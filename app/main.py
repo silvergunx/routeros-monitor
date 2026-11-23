@@ -1440,12 +1440,12 @@ INV_KINDS = {"dhcp", "wifi", "wireless", "wg", "ppp", "sys", "eth", "nbr", "brh"
 
 def parse_body(raw, rname):
     try:
-        d = json.loads(raw)
+        d = json.loads(raw, strict=False)  # strict=False: znaki sterujące w polach tekstowych (np. class-id z DHCP) nie psują całej paczki
         assert isinstance(d, dict)
         return d
     except Exception:
         try:
-            d = json.loads(re.sub(r":(?=\s*[,}\]])", ":null", raw))
+            d = json.loads(re.sub(r":(?=\s*[,}\]])", ":null", raw), strict=False)
             assert isinstance(d, dict)
             return d
         except Exception:
