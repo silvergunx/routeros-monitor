@@ -993,5 +993,10 @@
   "set.priv.local": "Local mode: turn everything off",
   "msg.priv_saved": "Privacy settings saved.",
   "msg.priv_local": "Local mode on: the panel asks the internet for nothing.",
-  "hint.privacy": "The panel only listens to routers and pulls nothing from them. These switches decide whether the panel server may additionally ask the internet for new versions and the vendor list."
+  "hint.privacy": "The panel only listens to routers and pulls nothing from them. These switches decide whether the panel server may additionally ask the internet for new versions and the vendor list.",
+  "set.qf.title": "Router log",
+  "set.qf.on": "Do not record the panel's fetch requests in the router log",
+  "set.qf.help": "The panel's scripts send data with /tool fetch and RouterOS writes every such request to its log (a dozen entries a minute), which fills the log. When on, the router configuration command adds an exception only to the default in-memory log rule; script errors stay visible. The change takes effect after you paste the command on the router again.",
+  "msg.quiet_saved": "Saved. Paste the configuration command on the routers again for the change to take effect.",
+  "hint.quiet_fetch": "Every time data is sent to the panel RouterOS records it in its log as a fetch entry. This switch hides those entries so they do not bury other events."
 }

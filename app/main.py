@@ -937,6 +937,14 @@ def syslog_target(request):
             return None
 
 
+def quiet_fetch_lines(on):
+    """Domyślna reguła logu w pamięci routera (topics=info) zapisuje każdy /tool fetch; skrypty panelu robią ich kilkanaście na minutę.
+    Włączone: reguła dostaje !fetch (błędy skryptów zostają widoczne). Wyłączone: przywraca pierwotną regułę."""
+    if on:
+        return [':do {/system logging set [find action=memory topics=info] topics=info,!fetch} on-error={}']
+    return [':do {/system logging set [find action=memory topics="info,!fetch"] topics=info} on-error={}']
+
+
 def syslog_lines(request):
     ip = syslog_target(request)
     lines = [":do {/system logging remove [find action=appsyslog]} on-error={}",
@@ -1030,7 +1038,7 @@ def setup_rsc(request: Request, t: str, iface: str = "ether1", list: str = "whit
         "/system script run app-monitor",
     ] + ["/system script run app-whitelist"] * wl + ["/system script run app-blacklist"] * bl + [
         "/system script run app-inventory",
-    ] + syslog_lines(request) + [
+    ] + quiet_fetch_lines(sget(s, "quiet_fetch", "1") == "1") + syslog_lines(request) + [
         ':put ("RouterOS Monitor: installed. Wi-Fi (wifi package): " . [:tostr ($appHasWifi > 0)] . ", Wi-Fi (wireless): " '
         '. [:tostr ($appHasWl > 0)] . ", DHCP server: " . [:tostr ([:len [/ip dhcp-server find]] > 0)])',
     ]) + "\n"
@@ -4883,7 +4891,7 @@ def settings_view(request, s, msg="", ok=True):
         "off_mult": offline_mult(s), "topo_enabled": topo_on(s),
         "thr_rows": [{"id": r.id, "name": r.name, "gap": reporting_gap(r.id), "auto_nr": auto_no_response(r.id),
                       "auto_off": auto_offline(r.id), "own_nr": _THR.get(r.id, {}).get("nr"), "own_off": _THR.get(r.id, {}).get("off"),
-                      "eff_nr": no_response_after(r.id), "eff_off": online_after(r.id)} for r in ordered_routers(s)], "nf": notif_view(s), "scope": scope_ctx(s), "ntfy_h": {"down": _NTFY_H["down"], "err": _NTFY_H["err"], "outbox": len(_OUTBOX),
+                      "eff_nr": no_response_after(r.id), "eff_off": online_after(r.id)} for r in ordered_routers(s)], "nf": notif_view(s), "scope": scope_ctx(s), "quiet_fetch": sget(s, "quiet_fetch", "1") == "1", "ntfy_h": {"down": _NTFY_H["down"], "err": _NTFY_H["err"], "outbox": len(_OUTBOX),
                  "since": dt.datetime.utcfromtimestamp(_NTFY_H["since"]).strftime("%Y-%m-%dT%H:%M:%S") if _NTFY_H["since"] else "",
                  "checked": dt.datetime.utcfromtimestamp(_NTFY_H["checked"]).strftime("%Y-%m-%dT%H:%M:%S") if _NTFY_H["checked"] else ""}, "langs": i18n.languages(),
         "mutes": [{"pat": m["pat"], "rid": m.get("rid"), "ts": m.get("ts", ""),
@@ -5377,6 +5385,14 @@ def settings_scope(request: Request, local_only: str = Form(""), targets_private
     s.commit()
     scope_load(s)
     return settings_view(request, s, tr("msg.scope_saved"), True)
+
+
+@app.post("/settings/quietfetch", dependencies=[Depends(admin)])
+def settings_quietfetch(request: Request, on: str = Form(""), s: Session = Depends(db)):
+    sset(s, "quiet_fetch", "1" if on == "1" else "0")
+    log(s, "log routera", "wpisy fetch w logu pamięci routera: %s" % ("ukryte" if on == "1" else "widoczne"))
+    s.commit()
+    return settings_view(request, s, tr("msg.quiet_saved"), True)
 
 
 @app.post("/settings/privacy", dependencies=[Depends(admin)])

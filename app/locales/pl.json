@@ -994,5 +994,10 @@
   "set.priv.local": "Tryb lokalny: wyłącz wszystko",
   "msg.priv_saved": "Ustawienia prywatności zapisane.",
   "msg.priv_local": "Tryb lokalny włączony: panel nie pyta internetu o nic.",
-  "hint.privacy": "Panel tylko słucha routerów i niczego od nich nie pobiera. Te przełączniki decydują, czy serwer panelu może dodatkowo sam zapytać internet o nowe wersje i listę producentów."
+  "hint.privacy": "Panel tylko słucha routerów i niczego od nich nie pobiera. Te przełączniki decydują, czy serwer panelu może dodatkowo sam zapytać internet o nowe wersje i listę producentów.",
+  "set.qf.title": "Log routera",
+  "set.qf.on": "Nie zapisuj w logu routera zapytań fetch panelu",
+  "set.qf.help": "Skrypty panelu wysyłają dane przez /tool fetch, a RouterOS zapisuje każde takie zapytanie w logu (kilkanaście wpisów na minutę), co zapycha log. Gdy włączone, komenda konfiguracyjna routera dodaje wyjątek tylko do domyślnej reguły logu w pamięci; błędy skryptów nadal są widoczne. Zmiana działa po ponownym wklejeniu komendy na routerze.",
+  "msg.quiet_saved": "Zapisano. Wklej komendę konfiguracyjną ponownie na routerach, żeby zmiana zadziałała.",
+  "hint.quiet_fetch": "Każde wysłanie danych do panelu RouterOS zapisuje w swoim logu jako wpis fetch. Ten przełącznik ukrywa te wpisy, żeby nie zasłaniały innych zdarzeń."
 }
