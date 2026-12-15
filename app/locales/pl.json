@@ -999,5 +999,6 @@
   "set.qf.on": "Nie zapisuj w logu routera zapytań fetch panelu",
   "set.qf.help": "Skrypty panelu wysyłają dane przez /tool fetch, a RouterOS zapisuje każde takie zapytanie w logu (kilkanaście wpisów na minutę), co zapycha log. Gdy włączone, komenda konfiguracyjna routera dodaje wyjątek tylko do domyślnej reguły logu w pamięci; błędy skryptów nadal są widoczne. Zmiana działa po ponownym wklejeniu komendy na routerze.",
   "msg.quiet_saved": "Zapisano. Wklej komendę konfiguracyjną ponownie na routerach, żeby zmiana zadziałała.",
-  "hint.quiet_fetch": "Każde wysłanie danych do panelu RouterOS zapisuje w swoim logu jako wpis fetch. Ten przełącznik ukrywa te wpisy, żeby nie zasłaniały innych zdarzeń."
+  "hint.quiet_fetch": "Każde wysłanie danych do panelu RouterOS zapisuje w swoim logu jako wpis fetch. Ten przełącznik ukrywa te wpisy, żeby nie zasłaniały innych zdarzeń.",
+  "set.https.sites": "Strony z plików sites/*.caddy (dodatkowe strony Caddy) są zawsze dołączane do konfiguracji, także po zapisie tych ustawień i po restarcie aplikacji."
 }

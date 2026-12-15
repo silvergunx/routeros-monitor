@@ -35,7 +35,9 @@ if ADMIN_PASSWORD in _EXAMPLES or SECRET_KEY in _EXAMPLES or len(SECRET_KEY) < 1
                      "(SECRET_KEY min. 16 znakow, np. openssl rand -hex 32), potem: docker compose up -d")
 RETENTION = int(os.getenv("RETENTION_DAYS", "30"))
 IFACE_RETENTION = max(1, int(os.getenv("IFACE_RETENTION_DAYS", "7")))  # pomiary interfejsów to największa tabela
-CADDY = os.getenv("CADDY_ADMIN", "http://caddy:2019")
+CADDY = os.getenv("CADDY_ADMIN", "http://caddy:2019")  # albo unix:/run/caddy-admin/admin.sock (gniazdo we wspólnym wolumenie z Caddy)
+CADDY_LEGACY = "http://caddy:2019"  # stary panel Caddy po TCP: tylko jako droga awaryjna przy przejściu na gniazdo
+CADDY_EXTRA = os.getenv("CADDY_EXTRA", "/etc/caddy/sites/*.caddy").strip()  # dodatkowe strony administratora (import po stronie Caddy)
 if os.getenv("DB_PASSWORD"):
     DB_URL = URL.create("postgresql+psycopg2", username="monitor", password=os.environ["DB_PASSWORD"],
                         host=os.getenv("DB_HOST", "db"), database="monitor")
@@ -2809,13 +2811,36 @@ def start_background_tasks():
     return tasks
 
 
+def caddy_targets():
+    """Adresy panelu administracyjnego Caddy do wypróbowania po kolei: (adres bazowy, ścieżka gniazda lub None).
+    Po przejściu na gniazdo unix stary Caddy z zapisaną (--resume) konfiguracją słucha jeszcze na TCP, więc ten adres jest rezerwowy."""
+    if CADDY.startswith("unix:"):
+        sock = CADDY[5:]
+        if sock.startswith("//"):
+            sock = sock[1:]
+        return [("http://caddy", sock), (CADDY_LEGACY, None)]
+    return [(CADDY, None)]
+
+
+def caddy_load(cfg, timeout=15):
+    """Wysyła konfigurację do Caddy (POST /load); zwraca odpowiedź albo zgłasza ostatni błąd połączenia."""
+    last = None
+    for base, sock in caddy_targets():
+        try:
+            tr_ = httpx.HTTPTransport(uds=sock) if sock else None
+            with httpx.Client(base_url=base, timeout=timeout, transport=tr_) as c:
+                return c.post("/load", content=cfg.encode(), headers={"Content-Type": "text/caddyfile"})
+        except Exception as e:
+            last = e
+    raise last
+
+
 async def push_caddy_config():
     for _ in range(40):
         try:
             with Session(engine) as s:
                 cfg = caddyfile(sget(s, "domain"), sget(s, "email"))
-            async with httpx.AsyncClient(timeout=10) as c:
-                r = await c.post(CADDY + "/load", content=cfg.encode(), headers={"Content-Type": "text/caddyfile"})
+            r = await run_in_threadpool(caddy_load, cfg, 10)
             if r.status_code == 200:
                 return
         except Exception:
@@ -4794,7 +4819,11 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$", re.I)
 
 
 def caddyfile(domain, email):
-    g = "{\n\tadmin 0.0.0.0:2019 {\n\t\torigins caddy:2019\n\t}\n"
+    if CADDY.startswith("unix:"):
+        # panel administracyjny tylko przez gniazdo we wspólnym wolumenie (app i caddy), bez portu w sieci Dockera
+        g = "{\n\tadmin unix/%s\n" % (CADDY[5:] if CADDY[5:].startswith("/") else "/" + CADDY[5:])
+    else:
+        g = "{\n\tadmin 0.0.0.0:2019 {\n\t\torigins caddy:2019\n\t}\n"
     if email:
         g += "\temail %s\n" % email
     g += "}\n"
@@ -4802,6 +4831,8 @@ def caddyfile(domain, email):
     out = g + ":80 {\n" + body + "}\n"
     if domain:
         out += "%s {\n%s}\n" % (domain, body)
+    if CADDY_EXTRA and not re.search(r"[\s{}]", CADDY_EXTRA):
+        out += "import %s\n" % CADDY_EXTRA  # strony z katalogu sites/ (Caddy rozwija import sam; brak plików to tylko ostrzeżenie)
     return out
 
 
@@ -5638,8 +5669,7 @@ def settings_save(request: Request, domain: str = Form(""), email: str = Form(""
     if email and not EMAIL_RE.match(email):
         return settings_view(request, s, tr("msg.mail_bad"), False)
     try:
-        r = httpx.post(CADDY + "/load", content=caddyfile(domain, email).encode(),
-                       headers={"Content-Type": "text/caddyfile"}, timeout=15)
+        r = caddy_load(caddyfile(domain, email))
     except Exception as e:
         return settings_view(request, s, tr("msg.caddy_conn", err=e), False)
     if r.status_code != 200:

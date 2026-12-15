@@ -14,7 +14,8 @@
 <form method="post"><p><input name="domain" value="{{domain}}" placeholder="monitor.example.com" style="width:280px"></p>
 <p><input name="email" value="{{email}}" placeholder="{{ t('set.https.email_ph') }}" style="width:280px"></p>
 <button>{{ t('set.https.save') }}</button></form>
-<p><small>{{ t('set.https.help') }}</small></p></div>
+<p><small>{{ t('set.https.help') }}</small></p>
+<p><small class="mut">{{ t('set.https.sites') }}</small></p></div>
 <div class="card"><h2>{{ t('set.iv.title') }}{{ hint('interval') }}</h2>
 <form method="post" action="/settings/interval" class="row" id="ivform"><select name="every" id="ivsel">{% for i in intervals %}<option value="{{i}}" {{'selected' if i==interval}}>{{ t('set.iv.every', i=i) }}{{' ⚠' if i in (1, 5) }}</option>{% endfor %}</select> <button class="p">{{ t('common.save') }}</button></form>
 <dialog id="ivdlg" class="dlg"><h3 style="margin-top:0">{{ t('set.iv.dlg_title') }}</h3>

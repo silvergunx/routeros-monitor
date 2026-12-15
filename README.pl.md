@@ -131,8 +131,11 @@ Gdy notatki wydania mówią, że któryś się zmienił, pobierz go ponownie (po
 cd routeros-monitor
 curl -fsSL https://raw.githubusercontent.com/silvergunx/routeros-monitor/main/backup.sh -o backup.sh
 curl -fsSL https://raw.githubusercontent.com/silvergunx/routeros-monitor/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/silvergunx/routeros-monitor/main/Caddyfile -o Caddyfile
+mkdir -p sites
 docker compose up -d
 ```
+`Caddyfile` i `docker-compose.yml` zmieniły się w wydaniu, które wprowadziło `sites/` i gniazdo administracyjne Caddy (patrz changelog): pobierz oba pliki i utwórz katalog `sites/` jak wyżej.
 (Własny `.env` zostaje; nowe zmienne mają wartości domyślne.) W drodze B `git pull` odświeża te pliki za Ciebie.
 
 **Droga B: budowa z kodu**
@@ -179,6 +182,29 @@ Wersje testowe (`-beta`) widzą też wydania testowe. Wyłączysz to przez `UPDA
 
 Nie używaj znaku `$` w wartościach (Compose traktuje go jako zmienną).
 Pozostałe ustawienia (interwał odczytu, test prędkości, whitelista, kolejność routerów, HTTPS) są w panelu w zakładce **Ustawienia**.
+
+## Dodatkowe strony w Caddy
+
+Gdy kontener `caddy` jest jedynym wejściem z internetu na hoście, może obsługiwać nie tylko panel, ale też inne kontenery dołączone do sieci
+compose albo serwery w sieci lokalnej. Każdą stronę wpisz do osobnego pliku `sites/nazwa.caddy`, np.:
+
+```
+# sites/example.caddy
+example.com {
+	reverse_proxy some-container:8080
+}
+```
+
+Pliki są dołączane **po** konfiguracji generowanej przez aplikację (jej domena i ustawienia HTTPS), przy każdym starcie kontenera `app` i przy
+każdym zapisie ustawień HTTPS, więc restart ich już nie usuwa. Zostają tylko na Twoim serwerze (`sites/*.caddy` jest w `.gitignore`).
+Brak katalogu `sites/` albo pusty katalog nie przeszkadza. Zastosowanie zmiany bez restartu:
+
+```
+docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile --address unix//run/caddy-admin/admin.sock
+```
+
+Ta komenda przeładowuje statyczny `Caddyfile`, w którym nie ma domeny panelu; zapis ustawień HTTPS w panelu (albo restart `app`) wysyła pełną konfigurację ponownie.
+Panel administracyjny Caddy nie jest już portem w sieci: to gniazdo we wspólnym wolumenie widocznym tylko dla kontenerów `app` i `caddy`, więc inne kontenery dołączone do sieci nie przepiszą konfiguracji Caddy.
 
 ## Kopie zapasowe
 

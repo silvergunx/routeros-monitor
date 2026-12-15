@@ -131,8 +131,11 @@ not part of the image. When the release notes say that one of them changed, down
 cd routeros-monitor
 curl -fsSL https://raw.githubusercontent.com/silvergunx/routeros-monitor/main/backup.sh -o backup.sh
 curl -fsSL https://raw.githubusercontent.com/silvergunx/routeros-monitor/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/silvergunx/routeros-monitor/main/Caddyfile -o Caddyfile
+mkdir -p sites
 docker compose up -d
 ```
+The `Caddyfile` and `docker-compose.yml` changed in the release that introduced `sites/` and the Caddy admin socket (see the changelog): download both and create the `sites/` directory as above.
 (Keep your own `.env`; new variables have defaults.) With option B `git pull` refreshes these files for you.
 
 **Option B: build from the source**
@@ -179,6 +182,29 @@ in the User-Agent. Test versions (`-beta`) also see test releases. Disable it wi
 
 Do not use the `$` character in values (Compose treats it as a variable).
 The other settings (polling interval, speed test, whitelist, router order, HTTPS) are in the panel under **Settings**.
+
+## Additional sites in Caddy
+
+When the `caddy` container is the only entry from the internet on your host, it can serve more than the panel: other containers joined to
+the compose network, or servers in your local network. Put each site in its own file `sites/name.caddy`, for example:
+
+```
+# sites/example.caddy
+example.com {
+	reverse_proxy some-container:8080
+}
+```
+
+The files are imported **after** the configuration the application generates (its own domain and HTTPS settings), at every start of the
+`app` container and every time you save the HTTPS settings, so a restart no longer removes them. They stay on your server only
+(`sites/*.caddy` is in `.gitignore`). A missing or empty `sites/` directory is fine. To apply a change without restarting anything:
+
+```
+docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile --address unix//run/caddy-admin/admin.sock
+```
+
+This reloads the static `Caddyfile`, which does not include the panel's own domain; saving the HTTPS settings in the panel (or restarting `app`) sends the full configuration again.
+The Caddy admin interface is no longer a network port: it is a socket in a volume shared only by the `app` and `caddy` containers, so other containers joined to the network cannot reconfigure Caddy.
 
 ## Backups
 
