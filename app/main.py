@@ -10,6 +10,7 @@ from markupsafe import Markup, escape
 import version as appver
 import speedengines
 import netguard
+import caddyhosts
 import backups as backuplib
 import applog
 import notify
@@ -2822,26 +2823,51 @@ def caddy_targets():
     return [(CADDY, None)]
 
 
-def caddy_load(cfg, timeout=15):
-    """Wysyła konfigurację do Caddy (POST /load); zwraca odpowiedź albo zgłasza ostatni błąd połączenia."""
+def caddy_call(method, path, timeout=15, **kw):
+    """Zapytanie do panelu administracyjnego Caddy; zwraca odpowiedź albo zgłasza ostatni błąd połączenia."""
     last = None
     for base, sock in caddy_targets():
         try:
             tr_ = httpx.HTTPTransport(uds=sock) if sock else None
             with httpx.Client(base_url=base, timeout=timeout, transport=tr_) as c:
-                return c.post("/load", content=cfg.encode(), headers={"Content-Type": "text/caddyfile"})
+                return c.request(method, path, **kw)
         except Exception as e:
             last = e
     raise last
 
 
+def caddy_load(cfg, timeout=15):
+    """Wysyła konfigurację do Caddy (POST /load)."""
+    return caddy_call("POST", "/load", timeout, content=cfg.encode(), headers={"Content-Type": "text/caddyfile"})
+
+
+def caddy_running_hosts():
+    """Domeny z konfiguracji, którą Caddy obsługuje teraz (pusty zbiór, gdy brak albo nie da się odczytać)."""
+    try:
+        r = caddy_call("GET", "/config/apps/http/servers", 8)
+        return caddyhosts.hosts_from(r.json()) if r.status_code == 200 else set()
+    except Exception:
+        return set()
+
+
 async def push_caddy_config():
+    before = None
     for _ in range(40):
         try:
+            if before is None:
+                before = await run_in_threadpool(caddy_running_hosts)
             with Session(engine) as s:
                 cfg = caddyfile(sget(s, "domain"), sget(s, "email"))
             r = await run_in_threadpool(caddy_load, cfg, 10)
             if r.status_code == 200:
+                after = await run_in_threadpool(caddy_running_hosts)
+                lost = sorted(before - after)
+                if lost:  # np. własne bloki dopisane kiedyś do Caddyfile, których nie ma w sites/
+                    msg = "po wysłaniu konfiguracji Caddy przestał obsługiwać: %s. Jeśli to Twoje strony, przenieś ich bloki do sites/<nazwa>.caddy" % ", ".join(lost[:10])
+                    print("caddy: " + msg, flush=True)
+                    with Session(engine) as s:
+                        log(s, "caddy", msg)
+                        s.commit()
                 return
         except Exception:
             pass
