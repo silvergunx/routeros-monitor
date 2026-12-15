@@ -125,6 +125,14 @@ docker compose pull
 docker compose up -d
 ```
 
+**Przed podmianą plików, jeśli dopisałeś własne bloki stron do `Caddyfile`** (dotyczy wydania, które wprowadziło `sites/`; nowy `Caddyfile` nadpisuje ten plik):
+1. Zrób kopię: `cp Caddyfile Caddyfile.bak`.
+2. Przenieś własne bloki stron (wszystko poza blokiem globalnym, `:80` i domeną panelu) do `sites/<nazwa>.caddy`.
+3. Dopiero potem podmień pliki i uruchom `docker compose up -d`.
+4. Sprawdź swoje strony.
+
+Bez tego kroku te strony przestaną działać po aktualizacji, bo nowy `Caddyfile` ich nie zawiera.
+
 Droga A aktualizuje tylko **obraz aplikacji**. Pliki obok `docker-compose.yml` (`docker-compose.yml`, `backup.sh`, `Caddyfile`) nie są częścią obrazu.
 Gdy notatki wydania mówią, że któryś się zmienił, pobierz go ponownie (poniżej `main` dla wersji `stable`; dla beta użyj `develop`):
 ```

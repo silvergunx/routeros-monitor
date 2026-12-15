@@ -125,6 +125,14 @@ docker compose pull
 docker compose up -d
 ```
 
+**Before replacing the files, if you added your own site blocks to `Caddyfile`** (this applies to the release that introduced `sites/`; the new `Caddyfile` overwrites that file):
+1. Make a copy: `cp Caddyfile Caddyfile.bak`.
+2. Move your own site blocks (everything except the global block, `:80` and the panel's domain) to `sites/<name>.caddy`.
+3. Only then replace the files and run `docker compose up -d`.
+4. Check your sites.
+
+Without this step those sites stop working after the update, because the new `Caddyfile` does not contain them.
+
 Option A only updates the **application image**. The files next to `docker-compose.yml` (`docker-compose.yml`, `backup.sh`, `Caddyfile`) are
 not part of the image. When the release notes say that one of them changed, download it again (`develop` below is the beta branch; use `main` for `stable`):
 ```
