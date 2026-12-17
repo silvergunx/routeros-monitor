@@ -29,6 +29,9 @@ Uwagi oznaczone **Routery** oznaczają, że trzeba ponownie wkleić komendę kon
 ### Zmieniono
 - Skrypt inwentarza VPN (`app-inv-vpn`) uruchamia się teraz tylko na routerach, które mają co zgłosić (interfejs WireGuard, sesje PPP/VPN lub tunele klienckie albo peery IPsec), więc router bez VPN nie wysyła co minutę żądań o VPN. Panel przestaje pokazywać wpisy VPN, które nie były odświeżane przez 5 minut. **Routery**: wklej ponownie komendę konfiguracyjną (wersja skryptu 9).
 
+### Naprawiono
+- Skrypt inwentarza DHCP (`app-inv-dhcp`) nie kończy się już co minutę błędem `Status 400, Bad Request`: urządzenie zgłaszające znaki sterujące w polu tekstowym (np. DHCP `class-id`) powodowało odrzucenie całej paczki przez serwer, więc lista urządzeń przestawała się odświeżać. Serwer przyjmuje teraz takie znaki w polach tekstowych. Nie trzeba nic zmieniać na routerach.
+
 ## [1.6.0] - 2026-11-12
 
 ### Dodano
