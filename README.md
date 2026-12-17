@@ -60,6 +60,16 @@ The interface is available in Polish and English, works in light and dark mode a
 - automatic database backups with download and delete in the panel, and an optional size limit for the stored backups
 - HTTPS in one click: enter a domain in Settings and a Let's Encrypt certificate is issued automatically (Caddy)
 
+## Principles
+
+RouterOS Monitor is free, open source (MIT) and is meant to stay that way. It is built around a few ideas:
+
+- **Easy for beginners.** You should not need to know RouterOS to get a useful picture of your network: one command to paste, plain-language messages, sensible defaults and a short explanation wherever a concept is new.
+- **No interference with security.** The application never knows your router passwords and never changes your firewall. Everything it installs on a router is listed in [docs/ROUTERY.md](docs/ROUTERY.md) and is easy to remove.
+- **Pleasant surprises.** Good defaults, automatic detection instead of manual setup, and visualisations that make a network understandable at a glance.
+- **Free and open, with no hidden parts.** No telemetry, no paywall and no closed components in the image (optional third-party programs are listed in [THIRD_PARTY.md](THIRD_PARTY.md)).
+- **Learning and sharing.** RouterOS makes it possible to get monitoring of the kind usually associated with big data at a sensible price. We want as many people as possible to learn from it and to share what they build, so the code, the documentation and the reasoning stay public. Questions, ideas and contributions are welcome.
+
 ## Requirements
 
 - a Linux server (tested on Ubuntu 26.04 LTS) with Docker and the Compose plugin
@@ -115,14 +125,25 @@ docker compose pull
 docker compose up -d
 ```
 
+**Before replacing the files, if you added your own site blocks to `Caddyfile`** (this applies to the release that introduced `sites/`; the new `Caddyfile` overwrites that file):
+1. Make a copy: `cp Caddyfile Caddyfile.bak`.
+2. Move your own site blocks (everything except the global block, `:80` and the panel's domain) to `sites/<name>.caddy`.
+3. Only then replace the files and run `docker compose up -d`.
+4. Check your sites.
+
+Without this step those sites stop working after the update, because the new `Caddyfile` does not contain them.
+
 Option A only updates the **application image**. The files next to `docker-compose.yml` (`docker-compose.yml`, `backup.sh`, `Caddyfile`) are
 not part of the image. When the release notes say that one of them changed, download it again (`develop` below is the beta branch; use `main` for `stable`):
 ```
 cd routeros-monitor
 curl -fsSL https://raw.githubusercontent.com/silvergunx/routeros-monitor/main/backup.sh -o backup.sh
 curl -fsSL https://raw.githubusercontent.com/silvergunx/routeros-monitor/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/silvergunx/routeros-monitor/main/Caddyfile -o Caddyfile
+mkdir -p sites
 docker compose up -d
 ```
+The `Caddyfile` and `docker-compose.yml` changed in the release that introduced `sites/` and the Caddy admin socket (see the changelog): download both and create the `sites/` directory as above.
 (Keep your own `.env`; new variables have defaults.) With option B `git pull` refreshes these files for you.
 
 **Option B: build from the source**
@@ -169,6 +190,29 @@ in the User-Agent. Test versions (`-beta`) also see test releases. Disable it wi
 
 Do not use the `$` character in values (Compose treats it as a variable).
 The other settings (polling interval, speed test, whitelist, router order, HTTPS) are in the panel under **Settings**.
+
+## Additional sites in Caddy
+
+When the `caddy` container is the only entry from the internet on your host, it can serve more than the panel: other containers joined to
+the compose network, or servers in your local network. Put each site in its own file `sites/name.caddy`, for example:
+
+```
+# sites/example.caddy
+example.com {
+	reverse_proxy some-container:8080
+}
+```
+
+The files are imported **after** the configuration the application generates (its own domain and HTTPS settings), at every start of the
+`app` container and every time you save the HTTPS settings, so a restart no longer removes them. They stay on your server only
+(`sites/*.caddy` is in `.gitignore`). A missing or empty `sites/` directory is fine. To apply a change without restarting anything:
+
+```
+docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile --address unix//run/caddy-admin/admin.sock
+```
+
+This reloads the static `Caddyfile`, which does not include the panel's own domain; saving the HTTPS settings in the panel (or restarting `app`) sends the full configuration again.
+The Caddy admin interface is no longer a network port: it is a socket in a volume shared only by the `app` and `caddy` containers, so other containers joined to the network cannot reconfigure Caddy.
 
 ## Backups
 
@@ -222,6 +266,7 @@ More languages are added with a single JSON file and no code changes: [docs/TRAN
 | Document | What is in it |
 |---|---|
 | [Releases](https://github.com/silvergunx/routeros-monitor/releases) and [CHANGELOG.md](CHANGELOG.md) | what changed in each version, and what has to be done on the routers or the server after an update |
+| [docs/START.md](docs/START.md) (Polish) | the first 5 minutes for someone who does not know RouterOS: from installation to the first view of the network |
 | [docs/ROUTERY.md](docs/ROUTERY.md) (Polish) | what the configuration command installs on a router, firewall rules for the whitelist and the blacklist, routers outside the local network |
 | [docs/NTFY.md](docs/NTFY.md) (Polish) | notifications through your own ntfy server: how it works, tested versions and minimum requirements, installation, accounts, phone setup (Android, iPhone), access from outside, troubleshooting |
 | [docs/BEZPIECZENSTWO.md](docs/BEZPIECZENSTWO.md) (Polish) and [SECURITY.md](SECURITY.md) | hardening notes and how to report a vulnerability |

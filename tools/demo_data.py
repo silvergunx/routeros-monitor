@@ -164,8 +164,9 @@ def build(s):
     # ---------------------------------------------------------------- inwentarz
     def inv(r, kind, key, data):
         s.add(main.Inv(router_id=r.id, kind=kind, key=key, data=json.dumps(dict(data, key=key)), seq="1", updated=now))
-    for r, spec in zip(rs, ROUTERS):
-        inv(r, "sys", "sys", spec["sys"])
+    HW = [("arm64", 4, 1400, 18, 24), ("arm64", 4, 1800, 0, 12), ("arm", 4, 716, 0, 9), ("arm", 2, 880, 5, 14)]  # architektura, rdzenie, MHz, DHCP, ARP
+    for (r, spec), (ar, cp, mh, dn, an) in zip(zip(rs, ROUTERS), HW):
+        inv(r, "sys", "sys", dict(spec["sys"], arch=ar, cpus=str(cp), mhz=str(mh), dhn=str(dn), arpn=str(an)))
     # porty Ethernet (zakładka Porty): nazwa -> (running, disabled, rate, full-duplex, bridge, komentarz)
     PORTS = {
         0: [("ether1", "true", "false", "1Gbps", "true", "", "ISP"), ("ether2", "true", "false", "1Gbps", "true", "bridge", "Office switch"),
@@ -178,17 +179,18 @@ def build(s):
         3: [("ether1", "true", "false", "1Gbps", "true", "", ""), ("ether2", "true", "false", "100Mbps", "false", "bridge", "Old phone"),
             ("ether3", "false", "false", "", "", "bridge", "")]}
     # sąsiedzi MNDP/LLDP (karta Topologia): router -> (port lokalny, identity, model, adres)
+    SD = {"nas-synology": "Linux DS918+ 4.4.302+", "unifi-usw8": "USW-Lite-8-PoE, 6.6.65"}   # opis systemu z LLDP
     NBR = {0: [("ether2", "ap-upstairs", "hAP ax3", "192.168.88.2"), ("ether5", "ap-garage", "cAP ac", "192.168.88.3"),
-               ("sfp-sfpplus1", "switch-office", "CRS326-24G-2S+", "192.168.88.9"), ("ether6", "nas-synology", "", "192.168.88.40")],
+               ("sfp-sfpplus1", "switch-office", "CRS326-24G-2S+", "192.168.88.9"), ("ether6", "nas-synology", "", "192.168.88.40"), ("ether7", "unifi-usw8", "", "192.168.88.12")],
            1: [("ether1", "master", "RB5009UG+S+IN", "192.168.88.1")], 2: [("ether1", "master", "RB5009UG+S+IN", "192.168.88.1")]}
     for ri, nl_ in NBR.items():
         for k, (port, ident, board, ip) in enumerate(nl_):
             m = "48:A9:8A:%02X:%02X:%02X" % (ri, k, 7)
-            inv(rs[ri], "nbr", m + "|" + port, dict(mac=m, id=ident, ip=ip, pl="MikroTik" if board else "", bd=board, **{"if": port}))
+            inv(rs[ri], "nbr", m + "|" + port, dict(mac=m, id=ident, ip=ip, pl="MikroTik" if board else "", bd=board, sd=SD.get(ident, ""), **{"if": port}))
     # urządzenia na kablu (tabela hostów bridge): 7 na Masterze i jedno na AP
     wired_idx = [i for i, d in enumerate(DEVICES) if not d[3]]
     for k, i in enumerate(wired_idx[:7]):
-        inv(rs[0], "brh", mac(i + 1), {"if": "ether%d" % (3 + k % 4)})
+        inv(rs[0], "brh", mac(i + 1), {"if": "ether%d" % (3 + k), "vid": "10"})
     if len(wired_idx) > 7:
         inv(rs[1], "brh", mac(wired_idx[7] + 1), {"if": "ether2"})
     # inne rodzaje VPN na Masterze: sesje serwera (L2TP, SSTP, OpenVPN), tunel wychodzący i IPsec
@@ -198,6 +200,13 @@ def build(s):
     inv(rs[0], "ppp", "sstp-out/out", dict(name="sstp-out-biuro", service="sstp-client", address="", uptime="", caller="vpn.biuro.example", out="1"))
     inv(rs[0], "ppp", "janek/pppoe", dict(name="janek", service="pppoe", address="10.30.0.2", uptime="9h", caller="AA:BB:CC:00:00:01"))
     inv(rs[0], "ipsec", "peers", dict(txt="198.51.100.20,site-warszawa,established;203.0.113.99,site-gdansk,connecting;"))
+    # serwer Proxmox na porcie ether10: host i maszyny wirtualne w kilku VLAN-ach, lista VLAN-ów z routera
+    PVE = [("pve-host", "BC:24:11:00:00:01", "30"), ("vm-nextcloud", "BC:24:11:00:00:02", "30"), ("vm-homeassistant", "BC:24:11:00:00:03", "10"),
+           ("vm-docker", "BC:24:11:00:00:04", "30"), ("vm-pihole", "BC:24:11:00:00:05", "10"), ("vm-guest-portal", "BC:24:11:00:00:06", "20")]
+    for k, (nm, vm_mac, vid) in enumerate(PVE):
+        inv(rs[0], "brh", vm_mac, {"if": "ether10", "vid": vid})
+        inv(rs[0], "dhcp", vm_mac, dict(ip="192.168.88.%d" % (150 + k), host=nm, comment="", status="bound", arp="reachable", bh="1", last="1m", dyn="false"))
+    inv(rs[0], "vlan", "list", {"txt": "10=vlan10-HOME;20=vlan20-GUEST;30=vlan30-SERWERY;"})
     for ri, plist in PORTS.items():
         for n, run, dis, rate, dup, br, cm in plist:
             inv(rs[ri], "eth", n, dict(run=run, dis=dis, rate=rate, dup=dup, ld="0", br=br, cm=cm))
@@ -205,7 +214,7 @@ def build(s):
     for i, (comment, host, last, wifi, static) in enumerate(DEVICES):
         ip = "192.168.88.%d" % last
         online = i % 7 != 5
-        LEASES[i] = dict(ip=ip, host=host, comment=comment, status="bound", arp="reachable" if online else "stale",
+        LEASES[i] = dict(cid="MSFT 5.0" if ("PC" in comment or "laptop" in comment.lower()) else ("android-dhcp-13" if "Android" in comment else ""), ip=ip, host=host, comment=comment, status="bound", arp="reachable" if online else "stale",
                          bh="1" if online else "0", last="%dm%02ds" % (rnd.randint(0, 40), rnd.randint(0, 59)), dyn="false" if static else "true")
         inv(rs[0], "dhcp", mac(i + 1), LEASES[i])
     for i in range(1, 6):
@@ -221,6 +230,7 @@ def build(s):
     cap_names = {1: "cap-upstairs", 2: "cap-garage"}
     for i, ri, ifc, sig, tx, rxr, snr, up in wifi_clients:
         data = {"interface": ifc, "signal": str(sig), "tx-rate": tx, "rx-rate": rxr, "signal-to-noise": str(snr), "uptime": up}
+        data["vlan-id"] = "20" if i % 5 == 4 else "10"          # sieć gości (VLAN 20) i domowa (VLAN 10)
         if ifc == "wifi1":
             data["band"] = "2ghz-n"                                 # radio 2,4 GHz
         inv(rs[ri], "wifi", mac(i + 1), data)                       # klient widziany przez swój AP (nazwę zna z dzierżawy DHCP kontrolera)

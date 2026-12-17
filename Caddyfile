@@ -1,7 +1,5 @@
 {
-	admin 0.0.0.0:2019 {
-		origins caddy:2019
-	}
+	admin unix//run/caddy-admin/admin.sock
 }
 :80 {
 	reverse_proxy app:8000 {
@@ -10,3 +8,4 @@
 		}
 	}
 }
+import /etc/caddy/sites/*.caddy

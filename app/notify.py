@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-TIMEOUT = 10  # serwer ntfy na małym urządzeniu (np. Pi Zero) bywa wolny
+TIMEOUT = 10  # serwer ntfy na małym, słabym komputerze bywa wolny
 MAX_PER_HOUR = 30  # górna granica liczby wiadomości na godzinę (ochrona przed zalaniem kanału)
 SEVERITY_PRIORITY = {"info": 3, "warning": 4, "critical": 5}   # priorytety ntfy (1-5)
 SEVERITY_TAGS = {"info": "information_source", "warning": "warning", "critical": "rotating_light"}
@@ -51,6 +51,23 @@ def send_ntfy(server, topic, title, message, severity="info", token=""):
                "priority": SEVERITY_PRIORITY.get(severity, 3), "tags": [SEVERITY_TAGS.get(severity, "information_source")]}
     err, _ = _post_json(server.strip().rstrip("/") + "/", payload, {"Authorization": "Bearer " + token} if token else None)
     return ("ntfy: " + err) if err else ""
+
+
+def check_ntfy(server, timeout=8):
+    """Sprawdza, czy serwer ntfy odpowiada (GET /v1/health). Zwraca "" gdy działa albo krótki opis błędu."""
+    if not valid_url(server):
+        return "invalid address"
+    req = urllib.request.Request(server.strip().rstrip("/") + "/v1/health", headers={"User-Agent": "routeros-monitor"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read(512).decode("utf-8", "replace").strip()
+        if body.startswith("{") and not json.loads(body).get("healthy", True):
+            return "unhealthy"
+        return ""
+    except urllib.error.HTTPError as e:
+        return "HTTP %d" % e.code
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return (str(getattr(e, "reason", e)) or type(e).__name__)[:120]
 
 
 def send_webhook(url, event):

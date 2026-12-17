@@ -5,9 +5,12 @@ import statistics
 import os, re, csv, io, json, math, asyncio, socket, hashlib, hmac, secrets, time, ipaddress, datetime as dt
 from urllib.parse import quote, urlparse, urlencode
 import i18n
+from jinja2 import pass_context
+from markupsafe import Markup, escape
 import version as appver
 import speedengines
 import netguard
+import caddyhosts
 import backups as backuplib
 import applog
 import notify
@@ -16,6 +19,7 @@ import httpx
 from fastapi import FastAPI, Request, Form, Depends, HTTPException, Body
 from fastapi.responses import JSONResponse, RedirectResponse, PlainTextResponse, Response, FileResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
+from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy.engine import URL
@@ -32,7 +36,9 @@ if ADMIN_PASSWORD in _EXAMPLES or SECRET_KEY in _EXAMPLES or len(SECRET_KEY) < 1
                      "(SECRET_KEY min. 16 znakow, np. openssl rand -hex 32), potem: docker compose up -d")
 RETENTION = int(os.getenv("RETENTION_DAYS", "30"))
 IFACE_RETENTION = max(1, int(os.getenv("IFACE_RETENTION_DAYS", "7")))  # pomiary interfejsów to największa tabela
-CADDY = os.getenv("CADDY_ADMIN", "http://caddy:2019")
+CADDY = os.getenv("CADDY_ADMIN", "http://caddy:2019")  # albo unix:/run/caddy-admin/admin.sock (gniazdo we wspólnym wolumenie z Caddy)
+CADDY_LEGACY = "http://caddy:2019"  # stary panel Caddy po TCP: tylko jako droga awaryjna przy przejściu na gniazdo
+CADDY_EXTRA = os.getenv("CADDY_EXTRA", "/etc/caddy/sites/*.caddy").strip()  # dodatkowe strony administratora (import po stronie Caddy)
 if os.getenv("DB_PASSWORD"):
     DB_URL = URL.create("postgresql+psycopg2", username="monitor", password=os.environ["DB_PASSWORD"],
                         host=os.getenv("DB_HOST", "db"), database="monitor")
@@ -41,8 +47,19 @@ else:
 engine = create_engine(DB_URL, pool_pre_ping=True, pool_size=10, max_overflow=10)  # niezależne zadania w tle + żądania WWW
 app = FastAPI()
 app.add_middleware(SessionMiddleware, secret_key=SECRET_KEY, max_age=86400 * 7)
+app.mount("/static", StaticFiles(directory=os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")), name="static")  # Chart.js dostarczany lokalnie: przeglądarka nie łączy się z CDN
 templates = Jinja2Templates(directory="templates")
 templates.env.globals["t"] = i18n.t
+
+
+@pass_context
+def hint(ctx, key):
+    """Ikona ⓘ z krotkim wyjasnieniem pojecia (tekst w locales: hint.<klucz>). Tryb Pro ukrywa ikony (CSS), tryb Uczę się je pokazuje."""
+    return Markup('<button type="button" class="hint" data-h="%s" aria-label="%s">ⓘ</button>' % (
+        escape(i18n.t(ctx, "hint." + key)), escape(i18n.t(ctx, "hint.aria"))))
+
+
+templates.env.globals["hint"] = hint
 tr = i18n._
 
 
@@ -55,6 +72,25 @@ templates.env.globals["tn"] = i18n.tn
 templates.env.globals["app_version"] = appver.current()
 templates.env.globals["update_info"] = appver.update_info
 templates.env.globals["languages"] = i18n.languages
+
+
+# zasięg sieci: opcjonalne zamknięcie przyjmowania danych od routerów do sieci prywatnych i VPN (ustawienie w panelu)
+_SCOPE = {"local_only": False, "targets_private": True, "blocked": 0, "last": "", "nets": []}
+# zapytania panelu do internetu (Prywatność): nowa instalacja zaczyna z wyłączonymi, istniejąca zachowuje dotychczasowe działanie
+_PRIV = {"update": True, "ros": True, "oui": True}
+PRIV_KEYS = {"update": "priv_update", "ros": "priv_ros", "oui": "priv_oui"}
+ROUTER_PATHS = {"/api/metrics", "/api/inventory", "/api/upgrade", "/api/live", "/api/speedtest", "/api/whitelist.rsc", "/api/blacklist.rsc", "/api/setup.rsc"}
+
+
+@app.middleware("http")
+async def router_scope(request: Request, call_next):
+    if _SCOPE["local_only"] and request.url.path in ROUTER_PATHS:
+        ip = request.client.host if request.client else ""
+        if not netguard.addr_allowed(ip, _SCOPE["nets"]):
+            _SCOPE["blocked"] += 1
+            _SCOPE["last"] = ip
+            return PlainTextResponse("forbidden: this panel accepts router data only from private networks", status_code=403)
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -507,6 +543,8 @@ def start():
                     s.add(AuditLog(ts=now(), action="użytkownik+", detail="%s (admin, z pliku .env)" % ADMIN_USER,
                                    who="system"))
                     s.commit()
+                priv_init(s)
+                scope_load(s)
             return
         except Exception as e:
             err = e
@@ -677,7 +715,8 @@ def q(text):
 
 # Wersja skryptów na routerze. Zwiększ ją TYLKO wtedy, gdy zmiana skryptów wymaga ponownego wklejenia komendy konfiguracyjnej:
 # panel pokazuje wtedy administratorowi, że skrypt routera jest nieaktualny. Router podaje swoją wersję w każdym zapytaniu (cv).
-SCRIPT_VERSION = 7
+SCRIPT_VERSION = 12
+_ROUTER_COST = {}  # id routera -> ostatnie czasy zbierania danych przez skrypt monitora (ms), do profilu sprzetowego
 _ROUTER_CV = {}  # id routera -> wersja skryptu zgłoszona w ostatnim zapytaniu (0 = skrypt bez znacznika wersji); po restarcie pusto do pierwszego pomiaru
 
 
@@ -700,6 +739,7 @@ def script_stale(r):
 
 MON = r'''
 :if ([:len [/system script job find where script="app-monitor"]] <= 1) do={
+  :local t0 [:timestamp]
   :local cpu [/system resource get cpu-load]
   :local tm [/system resource get total-memory]
   :local fm [/system resource get free-memory]
@@ -750,7 +790,8 @@ MON = r'''
       } on-error={}
     }
   } on-error={}
-  :local j "{\"id\":\"$id\",\"ver\":\"$ver\",\"up\":\"$up\",\"cpu\":$cpu,\"tm\":$tm,\"fm\":$fm,\"temp\":$temp,\"conns\":$conns,\"dhcp\":$dhcp,\"nw\":\5B$nw\5D,\"ifs\":\5B$ifs\5D}"
+  :local gms [:tostr ([:timestamp] - $t0)]
+  :local j "{\"id\":\"$id\",\"ver\":\"$ver\",\"up\":\"$up\",\"cpu\":$cpu,\"tm\":$tm,\"fm\":$fm,\"temp\":$temp,\"conns\":$conns,\"gms\":\"$gms\",\"dhcp\":$dhcp,\"nw\":\5B$nw\5D,\"ifs\":\5B$ifs\5D}"
   :local resp ""
   :do {:set resp ([/tool fetch url="@URL@/api/metrics?t=@TOKEN@&cv=@CV@&m=@MODS@" http-method=post http-data=$j http-header-field="Content-Type: application/json" output=user as-value]->"data")} on-error={
     :delay 3s
@@ -762,16 +803,16 @@ MON = r'''
 }
 '''
 
-INV_DHCP = '\n:local url "@URL@/api/inventory?t=@TOKEN@"\n:local seq [:tostr [:rndnum from=100000 to=999999999]]\n:local esc do={\n  :local o ""\n  :if ([:len $s] > 0) do={\n    :for k from=0 to=([:len $s] - 1) do={\n      :local ch [:pick $s $k]\n      :if ($ch = "\\"" || $ch = "\\\\") do={:set o ($o . "\\\\" . $ch)} else={\n        :if ($ch = "\\n" || $ch = "\\r" || $ch = "\\t") do={:set o ($o . " ")} else={:set o ($o . $ch)}\n      }\n    }\n  }\n  :return $o\n}\n:local send do={\n  :do {/tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none} on-error={\n    :delay 5s\n    /tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none\n  }\n}\n\n:local buf ""\n:foreach i in=[/ip dhcp-server lease find] do={\n  :do {\n    :local m [/ip dhcp-server lease get $i mac-address]\n    :local a [/ip dhcp-server lease get $i address]\n    :local hr [/ip dhcp-server lease get $i host-name]\n    :local h [$esc s=$hr]\n    :local cr [/ip dhcp-server lease get $i comment]\n    :local c [$esc s=$cr]\n    :local st [/ip dhcp-server lease get $i status]\n    :local ls [/ip dhcp-server lease get $i last-seen]\n    :local dy [/ip dhcp-server lease get $i dynamic]\n    :local arp ""\n    :local ai [/ip arp find where mac-address=$m]\n    :if ([:len $ai] > 0) do={:set arp [/ip arp get ($ai->0) status]}\n    :local bh 0\n    :do {:set bh [:len [/interface bridge host find where mac-address=$m]]} on-error={}\n    :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n    :set buf ($buf . "{\\"key\\":\\"$m\\",\\"ip\\":\\"$a\\",\\"host\\":\\"$h\\",\\"comment\\":\\"$c\\",\\"status\\":\\"$st\\",\\"last\\":\\"$ls\\",\\"dyn\\":\\"$dy\\",\\"arp\\":\\"$arp\\",\\"bh\\":\\"$bh\\"}")\n  } on-error={}\n  :if ([:len $buf] > 3000) do={\n    $send u=$url d=("{\\"k\\":\\"dhcp\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $buf . "\\5D}")\n    :set buf ""\n  }\n}\n# devices without a DHCP lease (static IP): from the ARP table\n:foreach i in=[/ip arp find] do={\n  :do {\n    :local m ""\n    :do {:set m [/ip arp get $i mac-address]} on-error={}\n    :local st [/ip arp get $i status]\n    :local a [/ip arp get $i address]\n    :local k $m\n    :if ([:len $m] = 0 || $m = "00:00:00:00:00:00") do={:set k ("ip-" . $a)}\n    :if ($st != "failed" && $st != "incomplete" && [:len [/ip dhcp-server lease find where mac-address=$m]] = 0) do={\n      :local ifc [/ip arp get $i interface]\n      :local bh 0\n      :do {:set bh [:len [/interface bridge host find where mac-address=$m]]} on-error={}\n      :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n      :set buf ($buf . "{\\"key\\":\\"$k\\",\\"mac\\":\\"$m\\",\\"ip\\":\\"$a\\",\\"src\\":\\"arp\\",\\"if\\":\\"$ifc\\",\\"arp\\":\\"$st\\",\\"bh\\":\\"$bh\\"}")\n    }\n  } on-error={}\n  :if ([:len $buf] > 3000) do={\n    $send u=$url d=("{\\"k\\":\\"dhcp\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $buf . "\\5D}")\n    :set buf ""\n  }\n}\n$send u=$url d=("{\\"k\\":\\"dhcp\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B" . $buf . "\\5D}")'
-INV_WIFI = '\n:local url "@URL@/api/inventory?t=@TOKEN@"\n:local seq [:tostr [:rndnum from=100000 to=999999999]]\n:local esc do={\n  :local o ""\n  :if ([:len $s] > 0) do={\n    :for k from=0 to=([:len $s] - 1) do={\n      :local ch [:pick $s $k]\n      :if ($ch = "\\"" || $ch = "\\\\") do={:set o ($o . "\\\\" . $ch)} else={\n        :if ($ch = "\\n" || $ch = "\\r" || $ch = "\\t") do={:set o ($o . " ")} else={:set o ($o . $ch)}\n      }\n    }\n  }\n  :return $o\n}\n:local send do={\n  :do {/tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none} on-error={\n    :delay 5s\n    /tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none\n  }\n}\n\n:local buf ""\n:foreach i in=[/interface wifi registration-table find] do={\n  :do {\n    :local a [/interface wifi registration-table get $i]\n    :local o ""\n    :foreach k,v in=$a do={\n      :if ($k ~ "^(interface|ssid|signal|band|uptime|last-ip|tx-ccq|signal-to-noise)\\$" || $k ~ "(rate|snr|noise|mcs|width|stream|strength)") do={\n        :local vs [$esc s=[:tostr $v]]\n        :set o ($o . ",\\"" . $k . "\\":\\"" . $vs . "\\"")\n      }\n    }\n    :local mac [/interface wifi registration-table get $i mac-address]\n    :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n    :set buf ($buf . "{\\"key\\":\\"" . $mac . "\\"" . $o . "}")\n  } on-error={}\n  :if ([:len $buf] > 3000) do={\n    $send u=$url d=("{\\"k\\":\\"wifi\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $buf . "\\5D}")\n    :set buf ""\n  }\n}\n$send u=$url d=("{\\"k\\":\\"wifi\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B" . $buf . "\\5D}")'
-INV_WIRELESS = '\n:local url "@URL@/api/inventory?t=@TOKEN@"\n:local seq [:tostr [:rndnum from=100000 to=999999999]]\n:local esc do={\n  :local o ""\n  :if ([:len $s] > 0) do={\n    :for k from=0 to=([:len $s] - 1) do={\n      :local ch [:pick $s $k]\n      :if ($ch = "\\"" || $ch = "\\\\") do={:set o ($o . "\\\\" . $ch)} else={\n        :if ($ch = "\\n" || $ch = "\\r" || $ch = "\\t") do={:set o ($o . " ")} else={:set o ($o . $ch)}\n      }\n    }\n  }\n  :return $o\n}\n:local send do={\n  :do {/tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none} on-error={\n    :delay 5s\n    /tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none\n  }\n}\n\n:local buf ""\n:foreach i in=[/interface wireless registration-table find] do={\n  :do {\n    :local a [/interface wireless registration-table get $i]\n    :local o ""\n    :foreach k,v in=$a do={\n      :if ($k ~ "^(interface|ssid|signal|band|uptime|last-ip|tx-ccq|signal-to-noise)\\$" || $k ~ "(rate|snr|noise|mcs|width|stream|strength)") do={\n        :local vs [$esc s=[:tostr $v]]\n        :set o ($o . ",\\"" . $k . "\\":\\"" . $vs . "\\"")\n      }\n    }\n    :local mac [/interface wireless registration-table get $i mac-address]\n    :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n    :set buf ($buf . "{\\"key\\":\\"" . $mac . "\\"" . $o . "}")\n  } on-error={}\n  :if ([:len $buf] > 3000) do={\n    $send u=$url d=("{\\"k\\":\\"wireless\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $buf . "\\5D}")\n    :set buf ""\n  }\n}\n$send u=$url d=("{\\"k\\":\\"wireless\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B" . $buf . "\\5D}")'
+INV_DHCP = '\n:local url "@URL@/api/inventory?t=@TOKEN@"\n:local seq [:tostr [:rndnum from=100000 to=999999999]]\n:local esc do={\n  :local o ""\n  :if ([:len $s] > 0) do={\n    :for k from=0 to=([:len $s] - 1) do={\n      :local ch [:pick $s $k]\n      :if ($ch = "\\"" || $ch = "\\\\") do={:set o ($o . "\\\\" . $ch)} else={\n        :if ($ch = "\\n" || $ch = "\\r" || $ch = "\\t") do={:set o ($o . " ")} else={:set o ($o . $ch)}\n      }\n    }\n  }\n  :return $o\n}\n:local send do={\n  :do {/tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none} on-error={\n    :delay 5s\n    /tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none\n  }\n}\n\n:local buf ""\n:foreach i in=[/ip dhcp-server lease find] do={\n  :do {\n    :local m [/ip dhcp-server lease get $i mac-address]\n    :local a [/ip dhcp-server lease get $i address]\n    :local hr [/ip dhcp-server lease get $i host-name]\n    :local h [$esc s=$hr]\n    :local cr [/ip dhcp-server lease get $i comment]\n    :local c [$esc s=$cr]\n    :local st [/ip dhcp-server lease get $i status]\n    :local cdr ""\n    :do {:set cdr [/ip dhcp-server lease get $i class-id]} on-error={}\n    :if ([:len $cdr] > 40) do={:set cdr [:pick $cdr 0 40]}\n    :local cd [$esc s=$cdr]\n    :local ls [/ip dhcp-server lease get $i last-seen]\n    :local dy [/ip dhcp-server lease get $i dynamic]\n    :local arp ""\n    :local ai [/ip arp find where mac-address=$m]\n    :if ([:len $ai] > 0) do={:set arp [/ip arp get ($ai->0) status]}\n    :local bh 0\n    :do {:set bh [:len [/interface bridge host find where mac-address=$m]]} on-error={}\n    :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n    :set buf ($buf . "{\\"key\\":\\"$m\\",\\"ip\\":\\"$a\\",\\"host\\":\\"$h\\",\\"comment\\":\\"$c\\",\\"status\\":\\"$st\\",\\"last\\":\\"$ls\\",\\"dyn\\":\\"$dy\\",\\"arp\\":\\"$arp\\",\\"bh\\":\\"$bh\\",\\"cid\\":\\"$cd\\"}")\n  } on-error={}\n  :if ([:len $buf] > 3000) do={\n    $send u=$url d=("{\\"k\\":\\"dhcp\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $buf . "\\5D}")\n    :set buf ""\n  }\n}\n# devices without a DHCP lease (static IP): from the ARP table\n:foreach i in=[/ip arp find] do={\n  :do {\n    :local m ""\n    :do {:set m [/ip arp get $i mac-address]} on-error={}\n    :local st [/ip arp get $i status]\n    :local a [/ip arp get $i address]\n    :local k $m\n    :if ([:len $m] = 0 || $m = "00:00:00:00:00:00") do={:set k ("ip-" . $a)}\n    :if ($st != "failed" && $st != "incomplete" && [:len [/ip dhcp-server lease find where mac-address=$m]] = 0) do={\n      :local ifc [/ip arp get $i interface]\n      :local bh 0\n      :do {:set bh [:len [/interface bridge host find where mac-address=$m]]} on-error={}\n      :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n      :set buf ($buf . "{\\"key\\":\\"$k\\",\\"mac\\":\\"$m\\",\\"ip\\":\\"$a\\",\\"src\\":\\"arp\\",\\"if\\":\\"$ifc\\",\\"arp\\":\\"$st\\",\\"bh\\":\\"$bh\\"}")\n    }\n  } on-error={}\n  :if ([:len $buf] > 3000) do={\n    $send u=$url d=("{\\"k\\":\\"dhcp\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $buf . "\\5D}")\n    :set buf ""\n  }\n}\n$send u=$url d=("{\\"k\\":\\"dhcp\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B" . $buf . "\\5D}")'
+INV_WIFI = '\n:local url "@URL@/api/inventory?t=@TOKEN@"\n:local seq [:tostr [:rndnum from=100000 to=999999999]]\n:local esc do={\n  :local o ""\n  :if ([:len $s] > 0) do={\n    :for k from=0 to=([:len $s] - 1) do={\n      :local ch [:pick $s $k]\n      :if ($ch = "\\"" || $ch = "\\\\") do={:set o ($o . "\\\\" . $ch)} else={\n        :if ($ch = "\\n" || $ch = "\\r" || $ch = "\\t") do={:set o ($o . " ")} else={:set o ($o . $ch)}\n      }\n    }\n  }\n  :return $o\n}\n:local send do={\n  :do {/tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none} on-error={\n    :delay 5s\n    /tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none\n  }\n}\n\n:local buf ""\n:foreach i in=[/interface wifi registration-table find] do={\n  :do {\n    :local a [/interface wifi registration-table get $i]\n    :local o ""\n    :foreach k,v in=$a do={\n      :if ($k ~ "^(interface|ssid|signal|band|uptime|last-ip|tx-ccq|signal-to-noise|vlan-id)\\$" || $k ~ "(rate|snr|noise|mcs|width|stream|strength)") do={\n        :local vs [$esc s=[:tostr $v]]\n        :set o ($o . ",\\"" . $k . "\\":\\"" . $vs . "\\"")\n      }\n    }\n    :local mac [/interface wifi registration-table get $i mac-address]\n    :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n    :set buf ($buf . "{\\"key\\":\\"" . $mac . "\\"" . $o . "}")\n  } on-error={}\n  :if ([:len $buf] > 3000) do={\n    $send u=$url d=("{\\"k\\":\\"wifi\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $buf . "\\5D}")\n    :set buf ""\n  }\n}\n$send u=$url d=("{\\"k\\":\\"wifi\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B" . $buf . "\\5D}")'
+INV_WIRELESS = '\n:local url "@URL@/api/inventory?t=@TOKEN@"\n:local seq [:tostr [:rndnum from=100000 to=999999999]]\n:local esc do={\n  :local o ""\n  :if ([:len $s] > 0) do={\n    :for k from=0 to=([:len $s] - 1) do={\n      :local ch [:pick $s $k]\n      :if ($ch = "\\"" || $ch = "\\\\") do={:set o ($o . "\\\\" . $ch)} else={\n        :if ($ch = "\\n" || $ch = "\\r" || $ch = "\\t") do={:set o ($o . " ")} else={:set o ($o . $ch)}\n      }\n    }\n  }\n  :return $o\n}\n:local send do={\n  :do {/tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none} on-error={\n    :delay 5s\n    /tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none\n  }\n}\n\n:local buf ""\n:foreach i in=[/interface wireless registration-table find] do={\n  :do {\n    :local a [/interface wireless registration-table get $i]\n    :local o ""\n    :foreach k,v in=$a do={\n      :if ($k ~ "^(interface|ssid|signal|band|uptime|last-ip|tx-ccq|signal-to-noise|vlan-id)\\$" || $k ~ "(rate|snr|noise|mcs|width|stream|strength)") do={\n        :local vs [$esc s=[:tostr $v]]\n        :set o ($o . ",\\"" . $k . "\\":\\"" . $vs . "\\"")\n      }\n    }\n    :local mac [/interface wireless registration-table get $i mac-address]\n    :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n    :set buf ($buf . "{\\"key\\":\\"" . $mac . "\\"" . $o . "}")\n  } on-error={}\n  :if ([:len $buf] > 3000) do={\n    $send u=$url d=("{\\"k\\":\\"wireless\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $buf . "\\5D}")\n    :set buf ""\n  }\n}\n$send u=$url d=("{\\"k\\":\\"wireless\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B" . $buf . "\\5D}")'
 INV_VPN = '\n:local url "@URL@/api/inventory?t=@TOKEN@"\n:local seq [:tostr [:rndnum from=100000 to=999999999]]\n:local esc do={\n  :local o ""\n  :if ([:len $s] > 0) do={\n    :for k from=0 to=([:len $s] - 1) do={\n      :local ch [:pick $s $k]\n      :if ($ch = "\\"" || $ch = "\\\\") do={:set o ($o . "\\\\" . $ch)} else={\n        :if ($ch = "\\n" || $ch = "\\r" || $ch = "\\t") do={:set o ($o . " ")} else={:set o ($o . $ch)}\n      }\n    }\n  }\n  :return $o\n}\n:local send do={\n  :do {/tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none} on-error={\n    :delay 5s\n    /tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none\n  }\n}\n\n:local buf ""\n:foreach i in=[/interface wireguard peers find] do={\n  :do {\n    :local pk [/interface wireguard peers get $i public-key]\n    :local ifn [/interface wireguard peers get $i interface]\n    :local nm ""\n    :do {:set nm [/interface wireguard peers get $i name]} on-error={}\n    :local nme [$esc s=$nm]\n    :local cm ""\n    :do {:set cm [/interface wireguard peers get $i comment]} on-error={}\n    :local cme [$esc s=$cm]\n    :local ep ""\n    :do {:set ep [/interface wireguard peers get $i current-endpoint-address]} on-error={}\n    :local hs ""\n    :do {:set hs [/interface wireguard peers get $i last-handshake]} on-error={}\n    :local rx ""\n    :local tx ""\n    :do {:set rx [/interface wireguard peers get $i rx]; :set tx [/interface wireguard peers get $i tx]} on-error={}\n    :local dis [/interface wireguard peers get $i disabled]\n    :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n    :set buf ($buf . "{\\"key\\":\\"$pk\\",\\"iface\\":\\"$ifn\\",\\"name\\":\\"$nme\\",\\"comment\\":\\"$cme\\",\\"endpoint\\":\\"$ep\\",\\"hs\\":\\"$hs\\",\\"rx\\":\\"$rx\\",\\"tx\\":\\"$tx\\",\\"disabled\\":\\"$dis\\"}")\n  } on-error={}\n  :if ([:len $buf] > 3000) do={\n    $send u=$url d=("{\\"k\\":\\"wg\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $buf . "\\5D}")\n    :set buf ""\n  }\n}\n$send u=$url d=("{\\"k\\":\\"wg\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B" . $buf . "\\5D}")\n:set buf ""\n:set seq [:tostr [:rndnum from=100000 to=999999999]]\n:foreach i in=[/ppp active find] do={\n  :do {\n    :local nmr [/ppp active get $i name]\n    :local nm [$esc s=$nmr]\n    :local sv [/ppp active get $i service]\n    :local ad [/ppp active get $i address]\n    :local up [/ppp active get $i uptime]\n    :local cir ""\n    :do {:set cir [/ppp active get $i caller-id]} on-error={}\n    :local ci [$esc s=$cir]\n    :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n    :local ky ($nm . "/" . $sv)\n    :set buf ($buf . "{\\"key\\":\\"$ky\\",\\"name\\":\\"$nm\\",\\"service\\":\\"$sv\\",\\"address\\":\\"$ad\\",\\"uptime\\":\\"$up\\",\\"caller\\":\\"$ci\\"}")\n  } on-error={}\n  :if ([:len $buf] > 3000) do={\n    $send u=$url d=("{\\"k\\":\\"ppp\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $buf . "\\5D}")\n    :set buf ""\n  }\n}\n# outgoing tunnels (l2tp-client)\n:foreach i in=[/interface l2tp-client find where running] do={\n  :do {\n    :local nmr [/interface l2tp-client get $i name]\n    :local nm [$esc s=$nmr]\n    :local ct ""\n    :do {:set ct [/interface l2tp-client get $i connect-to]} on-error={}\n    :local cte [$esc s=$ct]\n    :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n    :local ky ($nm . "/out")\n    :set buf ($buf . "{\\"key\\":\\"$ky\\",\\"name\\":\\"$nm\\",\\"service\\":\\"l2tp-client\\",\\"address\\":\\"\\",\\"uptime\\":\\"\\",\\"caller\\":\\"$cte\\",\\"out\\":\\"1\\"}")\n  } on-error={}\n}\n# outgoing tunnels (sstp-client)\n:foreach i in=[/interface sstp-client find where running] do={\n  :do {\n    :local nmr [/interface sstp-client get $i name]\n    :local nm [$esc s=$nmr]\n    :local ct ""\n    :do {:set ct [/interface sstp-client get $i connect-to]} on-error={}\n    :local cte [$esc s=$ct]\n    :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n    :local ky ($nm . "/out")\n    :set buf ($buf . "{\\"key\\":\\"$ky\\",\\"name\\":\\"$nm\\",\\"service\\":\\"sstp-client\\",\\"address\\":\\"\\",\\"uptime\\":\\"\\",\\"caller\\":\\"$cte\\",\\"out\\":\\"1\\"}")\n  } on-error={}\n}\n# outgoing tunnels (ovpn-client)\n:foreach i in=[/interface ovpn-client find where running] do={\n  :do {\n    :local nmr [/interface ovpn-client get $i name]\n    :local nm [$esc s=$nmr]\n    :local ct ""\n    :do {:set ct [/interface ovpn-client get $i connect-to]} on-error={}\n    :local cte [$esc s=$ct]\n    :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n    :local ky ($nm . "/out")\n    :set buf ($buf . "{\\"key\\":\\"$ky\\",\\"name\\":\\"$nm\\",\\"service\\":\\"ovpn-client\\",\\"address\\":\\"\\",\\"uptime\\":\\"\\",\\"caller\\":\\"$cte\\",\\"out\\":\\"1\\"}")\n  } on-error={}\n}\n# outgoing tunnels (pptp-client)\n:foreach i in=[/interface pptp-client find where running] do={\n  :do {\n    :local nmr [/interface pptp-client get $i name]\n    :local nm [$esc s=$nmr]\n    :local ct ""\n    :do {:set ct [/interface pptp-client get $i connect-to]} on-error={}\n    :local cte [$esc s=$ct]\n    :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n    :local ky ($nm . "/out")\n    :set buf ($buf . "{\\"key\\":\\"$ky\\",\\"name\\":\\"$nm\\",\\"service\\":\\"pptp-client\\",\\"address\\":\\"\\",\\"uptime\\":\\"\\",\\"caller\\":\\"$cte\\",\\"out\\":\\"1\\"}")\n  } on-error={}\n}\n$send u=$url d=("{\\"k\\":\\"ppp\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B" . $buf . "\\5D}")\n:global appIps\n:set appIps ""\n:do {:local f [:parse ":global appIps; :foreach p in=\\5B/ip ipsec active-peers find\\5D do={:do {:set appIps (\\$appIps . \\5B/ip ipsec active-peers get \\$p remote-address\\5D . \\",\\" . \\5B/ip ipsec active-peers get \\$p id\\5D . \\",\\" . \\5B/ip ipsec active-peers get \\$p state\\5D . \\";\\")} on-error={}}"]; $f} on-error={}\n:if ([:len $appIps] > 900) do={:set appIps [:pick $appIps 0 900]}\n:if ([:len $appIps] > 0) do={\n  $send u=$url d=("{\\"k\\":\\"ipsec\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B{\\"key\\":\\"peers\\",\\"txt\\":\\"" . [$esc s=$appIps] . "\\"}\\5D}")\n}'
-INV_SYS = '\n:local url "@URL@/api/inventory?t=@TOKEN@"\n:local seq [:tostr [:rndnum from=100000 to=999999999]]\n:local send do={\n  :do {/tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none} on-error={\n    :delay 5s\n    /tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none\n  }\n}\n:global appCaps ""\n:set appCaps ""\n:do {:local f [:parse ":global appCaps; :if (\\5B:tostr \\5B/interface wifi capsman get enabled\\5D\\5D ~ \\"^(true|yes)\\") do={:set appCaps (\\$appCaps . \\"manager,\\")}"]; $f} on-error={}\n:do {:local f [:parse ":global appCaps; :if (\\5B:tostr \\5B/interface wifi cap get enabled\\5D\\5D ~ \\"^(true|yes)\\") do={:set appCaps (\\$appCaps . \\"cap,\\")}"]; $f} on-error={}\n:do {:local f [:parse ":global appCaps; :if (\\5B:tostr \\5B/caps-man manager get enabled\\5D\\5D ~ \\"^(true|yes)\\") do={:set appCaps (\\$appCaps . \\"manager,\\")}"]; $f} on-error={}\n:do {:local f [:parse ":global appCaps; :if (\\5B:tostr \\5B/interface wireless cap get enabled\\5D\\5D ~ \\"^(true|yes)\\") do={:set appCaps (\\$appCaps . \\"cap,\\")}"]; $f} on-error={}\n:global appCapsN ""\n:set appCapsN ""\n:do {:local f [:parse ":global appCapsN; :set appCapsN \\5B:len \\5B/interface wifi capsman remote-cap find\\5D\\5D"]; $f} on-error={}\n:if ([:len [:tostr $appCapsN]] = 0) do={:do {:local f [:parse ":global appCapsN; :set appCapsN \\5B:len \\5B/caps-man remote-cap find\\5D\\5D"]; $f} on-error={}}\n:local model ""\n:local fwc ""\n:local fwu ""\n:do {:set model [/system routerboard get model]} on-error={}\n:do {:set fwc [/system routerboard get current-firmware]} on-error={}\n:do {:set fwu [/system routerboard get upgrade-firmware]} on-error={}\n:local wq [:len [/system package find where name~"^wifi-qcom" and disabled=no]]\n:local tm [/system resource get total-memory]\n:global appHasWifi\n:global appHasWl\n:set appHasWifi 0\n:set appHasWl 0\n:do {:local f [:parse ":global appHasWifi; :set appHasWifi [:len [/interface wifi find]]"]; $f} on-error={}\n:do {:local f [:parse ":global appHasWl; :set appHasWl [:len [/interface wireless find]]"]; $f} on-error={}\n:local dhs [:len [/ip dhcp-server find]]\n:local wgs 0\n:do {:set wgs [:len [/interface wireguard find]]} on-error={}\n:local mdl ""\n:for k from=0 to=([:len $model] - 1) do={:local ch [:pick $model $k]; :if ($ch != "\\"" && $ch != "\\\\") do={:set mdl ($mdl . $ch)}}\n$send u=$url d=("{\\"k\\":\\"sys\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B{\\"key\\":\\"sys\\",\\"caps\\":\\"$appCaps\\",\\"capsn\\":\\"$appCapsN\\",\\"model\\":\\"$mdl\\",\\"fwc\\":\\"$fwc\\",\\"fwu\\":\\"$fwu\\",\\"wq\\":\\"$wq\\",\\"tm\\":\\"$tm\\",\\"wifi\\":\\"$appHasWifi\\",\\"wl\\":\\"$appHasWl\\",\\"dhs\\":\\"$dhs\\",\\"wgs\\":\\"$wgs\\"}\\5D}")\n'
-INV_MAIN = '\n:if ([:len [/system script find where name="app-inv-dhcp"]] > 0) do={:do {/system script run app-inv-dhcp} on-error={}}\n:global appHasWifi\n:global appHasWl\n:set appHasWifi 0\n:set appHasWl 0\n:do {:local f [:parse ":global appHasWifi; :set appHasWifi [:len [/interface wifi find]]"]; $f} on-error={}\n:do {:local f [:parse ":global appHasWl; :set appHasWl [:len [/interface wireless find]]"]; $f} on-error={}\n:if ($appHasWifi > 0) do={:do {/system script run app-inv-wifi} on-error={}}\n:if ($appHasWl > 0) do={:do {/system script run app-inv-wireless} on-error={}}\n:do {/system script run app-inv-vpn} on-error={}\n:do {/system script run app-inv-sys} on-error={}\n:do {/system script run app-inv-eth} on-error={}\n:if ([:len [/system script find where name="app-inv-topo"]] > 0) do={:do {/system script run app-inv-topo} on-error={}}\n'
+INV_SYS = '\n:local url "@URL@/api/inventory?t=@TOKEN@"\n:local seq [:tostr [:rndnum from=100000 to=999999999]]\n:local send do={\n  :do {/tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none} on-error={\n    :delay 5s\n    /tool fetch url=$u http-method=post http-data=$d http-header-field="Content-Type: application/json" output=none\n  }\n}\n:global appCaps ""\n:set appCaps ""\n:do {:local f [:parse ":global appCaps; :if (\\5B:tostr \\5B/interface wifi capsman get enabled\\5D\\5D ~ \\"^(true|yes)\\") do={:set appCaps (\\$appCaps . \\"manager,\\")}"]; $f} on-error={}\n:do {:local f [:parse ":global appCaps; :if (\\5B:tostr \\5B/interface wifi cap get enabled\\5D\\5D ~ \\"^(true|yes)\\") do={:set appCaps (\\$appCaps . \\"cap,\\")}"]; $f} on-error={}\n:do {:local f [:parse ":global appCaps; :if (\\5B:tostr \\5B/caps-man manager get enabled\\5D\\5D ~ \\"^(true|yes)\\") do={:set appCaps (\\$appCaps . \\"manager,\\")}"]; $f} on-error={}\n:do {:local f [:parse ":global appCaps; :if (\\5B:tostr \\5B/interface wireless cap get enabled\\5D\\5D ~ \\"^(true|yes)\\") do={:set appCaps (\\$appCaps . \\"cap,\\")}"]; $f} on-error={}\n:global appCapsN ""\n:set appCapsN ""\n:do {:local f [:parse ":global appCapsN; :set appCapsN \\5B:len \\5B/interface wifi capsman remote-cap find\\5D\\5D"]; $f} on-error={}\n:if ([:len [:tostr $appCapsN]] = 0) do={:do {:local f [:parse ":global appCapsN; :set appCapsN \\5B:len \\5B/caps-man remote-cap find\\5D\\5D"]; $f} on-error={}}\n:local model ""\n:local fwc ""\n:local fwu ""\n:do {:set model [/system routerboard get model]} on-error={}\n:do {:set fwc [/system routerboard get current-firmware]} on-error={}\n:do {:set fwu [/system routerboard get upgrade-firmware]} on-error={}\n:local wq [:len [/system package find where name~"^wifi-qcom" and disabled=no]]\n:local tm [/system resource get total-memory]\n:local arch ""\n:local cpus ""\n:local mhz ""\n:do {:set arch [/system resource get architecture-name]; :set cpus [/system resource get cpu-count]; :set mhz [/system resource get cpu-frequency]} on-error={}\n:global appHasWifi\n:global appHasWl\n:set appHasWifi 0\n:set appHasWl 0\n:do {:local f [:parse ":global appHasWifi; :set appHasWifi [:len [/interface wifi find]]"]; $f} on-error={}\n:do {:local f [:parse ":global appHasWl; :set appHasWl [:len [/interface wireless find]]"]; $f} on-error={}\n:local dhs [:len [/ip dhcp-server find]]\n:local dhn 0\n:if ($dhs > 0) do={:do {:set dhn [:len [/ip dhcp-server lease find]]} on-error={}}\n:local arpn 0\n:do {:set arpn [:len [/ip arp find]]} on-error={}\n:local wgs 0\n:do {:set wgs [:len [/interface wireguard find]]} on-error={}\n:local mdl ""\n:for k from=0 to=([:len $model] - 1) do={:local ch [:pick $model $k]; :if ($ch != "\\"" && $ch != "\\\\") do={:set mdl ($mdl . $ch)}}\n$send u=$url d=("{\\"k\\":\\"sys\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B{\\"key\\":\\"sys\\",\\"caps\\":\\"$appCaps\\",\\"capsn\\":\\"$appCapsN\\",\\"model\\":\\"$mdl\\",\\"fwc\\":\\"$fwc\\",\\"fwu\\":\\"$fwu\\",\\"wq\\":\\"$wq\\",\\"tm\\":\\"$tm\\",\\"wifi\\":\\"$appHasWifi\\",\\"wl\\":\\"$appHasWl\\",\\"dhs\\":\\"$dhs\\",\\"wgs\\":\\"$wgs\\",\\"arch\\":\\"$arch\\",\\"cpus\\":\\"$cpus\\",\\"mhz\\":\\"$mhz\\",\\"dhn\\":\\"$dhn\\",\\"arpn\\":\\"$arpn\\"}\\5D}")\n'
+INV_MAIN = '\n:if ([:len [/system script find where name="app-inv-dhcp"]] > 0) do={:do {/system script run app-inv-dhcp} on-error={}}\n:global appHasWifi\n:global appHasWl\n:set appHasWifi 0\n:set appHasWl 0\n:do {:local f [:parse ":global appHasWifi; :set appHasWifi [:len [/interface wifi find]]"]; $f} on-error={}\n:do {:local f [:parse ":global appHasWl; :set appHasWl [:len [/interface wireless find]]"]; $f} on-error={}\n:if ($appHasWifi > 0) do={:do {/system script run app-inv-wifi} on-error={}}\n:if ($appHasWl > 0) do={:do {/system script run app-inv-wireless} on-error={}}\n:global appHasVpn\n:set appHasVpn 0\n:do {:if ([:len [/interface wireguard find]] > 0 || [:len [/ppp active find]] > 0 || [:len [/interface l2tp-client find]] > 0 || [:len [/interface sstp-client find]] > 0 || [:len [/interface ovpn-client find]] > 0 || [:len [/interface pptp-client find]] > 0) do={:set appHasVpn 1}} on-error={:set appHasVpn 1}\n:do {:local f [:parse ":global appHasVpn; :if (\\5B:len \\5B/ip ipsec active-peers find\\5D\\5D > 0) do={:set appHasVpn 1}"]; $f} on-error={}\n:if ($appHasVpn > 0) do={:do {/system script run app-inv-vpn} on-error={}}\n:do {/system script run app-inv-sys} on-error={}\n:do {/system script run app-inv-eth} on-error={}\n:if ([:len [/system script find where name="app-inv-topo"]] > 0) do={:do {/system script run app-inv-topo} on-error={}}\n'
 
 INV_ETH = INV_DHCP[:INV_DHCP.index(':local buf ""')].rstrip('\n') + '\n' + '\n:local buf ""\n:foreach i in=[/interface ethernet find] do={\n  :do {\n    :local n [/interface ethernet get $i name]\n    :local dis [/interface ethernet get $i disabled]\n    :local run [/interface ethernet get $i running]\n    :local cm ""\n    :do {:set cm [/interface ethernet get $i comment]} on-error={}\n    :local ce [$esc s=$cm]\n    :local rate ""\n    :local dup ""\n    :do {\n      :local mo [/interface ethernet monitor $i once as-value]\n      :set rate ($mo->"rate")\n      :set dup ($mo->"full-duplex")\n    } on-error={}\n    :local ld ""\n    :do {:set ld [/interface ethernet get $i link-downs]} on-error={}\n    :local br ""\n    :do {:set br [/interface bridge port get [find where interface=$n] bridge]} on-error={}\n    :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n    :set buf ($buf . "{\\"key\\":\\"$n\\",\\"run\\":\\"$run\\",\\"dis\\":\\"$dis\\",\\"rate\\":\\"$rate\\",\\"dup\\":\\"$dup\\",\\"ld\\":\\"$ld\\",\\"br\\":\\"$br\\",\\"cm\\":\\"$ce\\"}")\n  } on-error={}\n  :if ([:len $buf] > 3000) do={\n    $send u=$url d=("{\\"k\\":\\"eth\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $buf . "\\5D}")\n    :set buf ""\n  }\n}\n$send u=$url d=("{\\"k\\":\\"eth\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B" . $buf . "\\5D}")'
 
-INV_TOPO = INV_DHCP[:INV_DHCP.index(':local buf ""')].rstrip('\n') + '\n' + '\n:local buf ""\n:local n 0\n:local trunk ";"\n:foreach i in=[/ip neighbor find] do={\n  :if ($n < 80) do={\n    :set n ($n + 1)\n    :do {\n      :local m [/ip neighbor get $i mac-address]\n      :local ifc [:tostr [/ip neighbor get $i interface]]\n      :set trunk ($trunk . $ifc . ";")\n      :if ([:len $ifc] > 30) do={:set ifc [:pick $ifc 0 30]}\n      :local idn ""\n      :do {:set idn [/ip neighbor get $i identity]} on-error={}\n      :if ([:len $idn] > 40) do={:set idn [:pick $idn 0 40]}\n      :local ide [$esc s=$idn]\n      :local ad ""\n      :do {:set ad [:tostr [/ip neighbor get $i address]]} on-error={}\n      :if ([:len $ad] > 40) do={:set ad [:pick $ad 0 40]}\n      :local pl ""\n      :do {:set pl [/ip neighbor get $i platform]} on-error={}\n      :if ([:len $pl] > 20) do={:set pl [:pick $pl 0 20]}\n      :local ple [$esc s=$pl]\n      :local bd ""\n      :do {:set bd [/ip neighbor get $i board]} on-error={}\n      :if ([:len $bd] > 24) do={:set bd [:pick $bd 0 24]}\n      :local bde [$esc s=$bd]\n      :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n      :set buf ($buf . "{\\"key\\":\\"" . $m . "|" . $ifc . "\\",\\"mac\\":\\"" . $m . "\\",\\"if\\":\\"" . $ifc . "\\",\\"id\\":\\"" . $ide . "\\",\\"ip\\":\\"" . $ad . "\\",\\"pl\\":\\"" . $ple . "\\",\\"bd\\":\\"" . $bde . "\\"}")\n    } on-error={}\n    :if ([:len $buf] > 1200) do={\n      $send u=$url d=("{\\"k\\":\\"nbr\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $buf . "\\5D}")\n      :set buf ""\n    }\n  }\n}\n$send u=$url d=("{\\"k\\":\\"nbr\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B" . $buf . "\\5D}")\n:local hb ""\n:local hn 0\n:foreach h in=[/interface bridge host find where local=no] do={\n  :if ($hn < 150) do={\n    :do {\n      :local oi [/interface bridge host get $h on-interface]\n      :if ([:typeof [:find $trunk (";" . $oi . ";")]] = "nil" && [:typeof [:find $trunk (";" . $oi . ",")]] = "nil" && [:typeof [:find $trunk ("," . $oi . ";")]] = "nil" && [:typeof [:find $trunk ("," . $oi . ",")]] = "nil") do={\n        :set hn ($hn + 1)\n        :local hm [/interface bridge host get $h mac-address]\n        :if ([:len $oi] > 30) do={:set oi [:pick $oi 0 30]}\n        :if ([:len $hb] > 0) do={:set hb ($hb . ",")}\n        :set hb ($hb . "{\\"key\\":\\"" . $hm . "\\",\\"if\\":\\"" . $oi . "\\"}")\n      }\n    } on-error={}\n    :if ([:len $hb] > 1200) do={\n      $send u=$url d=("{\\"k\\":\\"brh\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $hb . "\\5D}")\n      :set hb ""\n    }\n  }\n}\n$send u=$url d=("{\\"k\\":\\"brh\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B" . $hb . "\\5D}")\n:global appRad\n:set appRad ""\n:do {:local f [:parse ":global appRad; :foreach r in=\\5B/interface wifi radio find\\5D do={:do {:set appRad (\\$appRad . \\5B/interface wifi radio get \\$r interface\\5D . \\"=\\" . \\5B/interface wifi radio get \\$r cap\\5D . \\";\\")} on-error={}}"]; $f} on-error={}\n:if ([:len $appRad] > 900) do={:set appRad [:pick $appRad 0 900]}\n:if ([:len $appRad] > 0) do={\n  $send u=$url d=("{\\"k\\":\\"cap\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B{\\"key\\":\\"radios\\",\\"txt\\":\\"" . [$esc s=$appRad] . "\\"}\\5D}")\n}'
+INV_TOPO = INV_DHCP[:INV_DHCP.index(':local buf ""')].rstrip('\n') + '\n' + '\n:local buf ""\n:local n 0\n:local trunk ";"\n:foreach i in=[/ip neighbor find] do={\n  :if ($n < 80) do={\n    :set n ($n + 1)\n    :do {\n      :local m [/ip neighbor get $i mac-address]\n      :local ifc [:tostr [/ip neighbor get $i interface]]\n      :set trunk ($trunk . $ifc . ";")\n      :if ([:len $ifc] > 30) do={:set ifc [:pick $ifc 0 30]}\n      :local idn ""\n      :do {:set idn [/ip neighbor get $i identity]} on-error={}\n      :if ([:len $idn] > 40) do={:set idn [:pick $idn 0 40]}\n      :local ide [$esc s=$idn]\n      :local ad ""\n      :do {:set ad [:tostr [/ip neighbor get $i address]]} on-error={}\n      :if ([:len $ad] > 40) do={:set ad [:pick $ad 0 40]}\n      :local pl ""\n      :do {:set pl [/ip neighbor get $i platform]} on-error={}\n      :if ([:len $pl] > 20) do={:set pl [:pick $pl 0 20]}\n      :local ple [$esc s=$pl]\n      :local bd ""\n      :do {:set bd [/ip neighbor get $i board]} on-error={}\n      :if ([:len $bd] > 24) do={:set bd [:pick $bd 0 24]}\n      :local bde [$esc s=$bd]\n      :local sd ""\n      :do {:set sd [/ip neighbor get $i system-description]} on-error={}\n      :if ([:len $sd] > 60) do={:set sd [:pick $sd 0 60]}\n      :local sde [$esc s=$sd]\n      :if ([:len $buf] > 0) do={:set buf ($buf . ",")}\n      :set buf ($buf . "{\\"key\\":\\"" . $m . "|" . $ifc . "\\",\\"mac\\":\\"" . $m . "\\",\\"if\\":\\"" . $ifc . "\\",\\"id\\":\\"" . $ide . "\\",\\"ip\\":\\"" . $ad . "\\",\\"pl\\":\\"" . $ple . "\\",\\"bd\\":\\"" . $bde . "\\",\\"sd\\":\\"" . $sde . "\\"}")\n    } on-error={}\n    :if ([:len $buf] > 1200) do={\n      $send u=$url d=("{\\"k\\":\\"nbr\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $buf . "\\5D}")\n      :set buf ""\n    }\n  }\n}\n$send u=$url d=("{\\"k\\":\\"nbr\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B" . $buf . "\\5D}")\n:local hb ""\n:local hn 0\n:foreach h in=[/interface bridge host find where local=no] do={\n  :if ($hn < 150) do={\n    :do {\n      :local oi [/interface bridge host get $h on-interface]\n      :if ([:typeof [:find $trunk (";" . $oi . ";")]] = "nil" && [:typeof [:find $trunk (";" . $oi . ",")]] = "nil" && [:typeof [:find $trunk ("," . $oi . ";")]] = "nil" && [:typeof [:find $trunk ("," . $oi . ",")]] = "nil") do={\n        :set hn ($hn + 1)\n        :local hm [/interface bridge host get $h mac-address]\n        :if ([:len $oi] > 30) do={:set oi [:pick $oi 0 30]}\n        :if ([:len $hb] > 0) do={:set hb ($hb . ",")}\n        :local hv ""\n        :do {:set hv [/interface bridge host get $h vid]} on-error={}\n        :set hb ($hb . "{\\"key\\":\\"" . $hm . "\\",\\"if\\":\\"" . $oi . "\\",\\"vid\\":\\"" . $hv . "\\"}")\n      }\n    } on-error={}\n    :if ([:len $hb] > 1200) do={\n      $send u=$url d=("{\\"k\\":\\"brh\\",\\"seq\\":\\"$seq\\",\\"done\\":false,\\"items\\":\\5B" . $hb . "\\5D}")\n      :set hb ""\n    }\n  }\n}\n$send u=$url d=("{\\"k\\":\\"brh\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B" . $hb . "\\5D}")\n:global appRad\n:set appRad ""\n:do {:local f [:parse ":global appRad; :foreach r in=\\5B/interface wifi radio find\\5D do={:do {:set appRad (\\$appRad . \\5B/interface wifi radio get \\$r interface\\5D . \\"=\\" . \\5B/interface wifi radio get \\$r cap\\5D . \\";\\")} on-error={}}"]; $f} on-error={}\n:if ([:len $appRad] > 900) do={:set appRad [:pick $appRad 0 900]}\n:if ([:len $appRad] > 0) do={\n  $send u=$url d=("{\\"k\\":\\"cap\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B{\\"key\\":\\"radios\\",\\"txt\\":\\"" . [$esc s=$appRad] . "\\"}\\5D}")\n}\n:local vt ""\n:foreach v in=[/interface vlan find] do={\n  :do {\n    :local vn [/interface vlan get $v name]\n    :local va ""\n    :foreach a in=[/ip address find where interface=$vn and !disabled] do={:set va ($va . [/ip address get $a address] . ",")}\n    :if ([:len $va] > 0) do={:set va ("|" . [:pick $va 0 ([:len $va] - 1)])}\n    :if ([:len $vn] > 24) do={:set vn [:pick $vn 0 24]}\n    :set vt ($vt . [/interface vlan get $v vlan-id] . "=" . $vn . $va . ";")\n  } on-error={}\n}\n:if ([:len $vt] > 1500) do={:set vt [:pick $vt 0 1500]}\n:if ([:len $vt] > 0) do={\n  $send u=$url d=("{\\"k\\":\\"vlan\\",\\"seq\\":\\"$seq\\",\\"done\\":true,\\"items\\":\\5B{\\"key\\":\\"list\\",\\"txt\\":\\"" . [$esc s=$vt] . "\\"}\\5D}")\n}'
 
 
 LIVE = r'''
@@ -899,6 +940,14 @@ def syslog_target(request):
             return None
 
 
+def quiet_fetch_lines(on):
+    """Domyślna reguła logu w pamięci routera (topics=info) zapisuje każdy /tool fetch; skrypty panelu robią ich kilkanaście na minutę.
+    Włączone: reguła dostaje !fetch (błędy skryptów zostają widoczne). Wyłączone: przywraca pierwotną regułę."""
+    if on:
+        return [':do {/system logging set [find action=memory topics=info] topics=info,!fetch} on-error={}']
+    return [':do {/system logging set [find action=memory topics="info,!fetch"] topics=info} on-error={}']
+
+
 def syslog_lines(request):
     ip = syslog_target(request)
     lines = [":do {/system logging remove [find action=appsyslog]} on-error={}",
@@ -992,7 +1041,7 @@ def setup_rsc(request: Request, t: str, iface: str = "ether1", list: str = "whit
         "/system script run app-monitor",
     ] + ["/system script run app-whitelist"] * wl + ["/system script run app-blacklist"] * bl + [
         "/system script run app-inventory",
-    ] + syslog_lines(request) + [
+    ] + quiet_fetch_lines(sget(s, "quiet_fetch", "1") == "1") + syslog_lines(request) + [
         ':put ("RouterOS Monitor: installed. Wi-Fi (wifi package): " . [:tostr ($appHasWifi > 0)] . ", Wi-Fi (wireless): " '
         '. [:tostr ($appHasWl > 0)] . ", DHCP server: " . [:tostr ([:len [/ip dhcp-server find]] > 0)])',
     ]) + "\n"
@@ -1010,7 +1059,7 @@ def router_page(rid: int, request: Request, s: Session = Depends(db)):
     m = s.scalar(select(Metric).where(Metric.router_id == r.id).order_by(Metric.ts.desc()).limit(1))
     names, wan, w = wan_info(s, r)
     return templates.TemplateResponse(request, "router.html", {"r": r, "cmd": cmd, "m": m, "names": names,
-                                                              "inv": inventory_view(s, r), "upd": update_available(r),
+                                                              "inv": inventory_view(s, r), "hw": hw_profile(s, r) if request.state.user.is_admin else None, "upd": update_available(r),
                                                               "stale": script_stale(r) and request.state.user.is_admin,
                                                               "si": sys_info(s, r),
                                                               "hours": router_hours(request.state.user, r.id),
@@ -1337,6 +1386,11 @@ def _store_metrics(s, t, raw, ip=None, cv=0, mods=""):
         except Exception:
             print("BAD METRICS BODY from %s: %r" % (r.name, raw[:1500]), flush=True)
             raise HTTPException(400, "bad json")
+    gms = parse_rtt(d.get("gms"))
+    if gms is not None:
+        c = _ROUTER_COST.setdefault(r.id, [])
+        c.append(gms)
+        del c[:-30]
     n = now()
     prev = s.scalar(select(Metric).where(Metric.router_id == r.id).order_by(Metric.ts.desc()).limit(1))
     sec = (n - prev.ts).total_seconds() if prev else 0
@@ -1392,17 +1446,17 @@ def _store_metrics(s, t, raw, ip=None, cv=0, mods=""):
 
 
 # ---------- inventory (DHCP / Wi-Fi / VPN) ----------
-INV_KINDS = {"dhcp", "wifi", "wireless", "wg", "ppp", "sys", "eth", "nbr", "brh", "cap", "ipsec"}
+INV_KINDS = {"dhcp", "wifi", "wireless", "wg", "ppp", "sys", "eth", "nbr", "brh", "cap", "ipsec", "vlan"}
 
 
 def parse_body(raw, rname):
     try:
-        d = json.loads(raw)
+        d = json.loads(raw, strict=False)  # strict=False: znaki sterujące w polach tekstowych (np. class-id z DHCP) nie psują całej paczki
         assert isinstance(d, dict)
         return d
     except Exception:
         try:
-            d = json.loads(re.sub(r":(?=\s*[,}\]])", ":null", raw))
+            d = json.loads(re.sub(r":(?=\s*[,}\]])", ":null", raw), strict=False)
             assert isinstance(d, dict)
             return d
         except Exception:
@@ -1719,7 +1773,7 @@ def oui_refresh(force=False):
             age = (now() - dt.datetime.fromisoformat(last)).days if last else None
         except ValueError:
             age = None
-        if not force and (not OUI_AUTO or (age is not None and age < OUI_DAYS)):
+        if not force and (not OUI_AUTO or not _PRIV["oui"] or (age is not None and age < OUI_DAYS)):
             return len(OUI), None
         try:
             data = oui.parse_ieee_csv(oui.download())
@@ -1838,15 +1892,117 @@ def ports_view(s, r, rows, wan):
     return out
 
 
+def parse_vlan_txt(txt):
+    """'10=vlan10-LAN|192.168.10.1/24;20=vlan20-GUEST;' -> ({10: 'LAN', 20: 'GUEST'}, [(sieć, id VLAN), ...])."""
+    names, nets = {}, []
+    for part in (txt or "").split(";"):
+        vid, _, rest = part.partition("=")
+        if not vid.strip().isdigit() or not rest:
+            continue
+        vid = int(vid)
+        nm, _, adr = rest.partition("|")
+        names.setdefault(vid, re.sub(r"^vlan[-_ ]?\d*[-_ ]*", "", nm, flags=re.I).strip("-_ "))
+        for a in adr.split(","):
+            try:
+                nets.append((ipaddress.ip_interface(a.strip()).network, vid))
+            except ValueError:
+                pass
+    return names, nets
+
+
+def vlan_by_ip(nets, ip):
+    """VLAN urządzenia z jego adresu IP: sieć interfejsu VLAN routera, do której adres należy (najdłuższy prefiks wygrywa).
+    Działa dla każdego urządzenia, także gdy sterownik Wi-Fi nie podaje vlan-id w tabeli rejestracji."""
+    try:
+        a = ipaddress.ip_address((ip or "").strip())
+    except ValueError:
+        return None
+    best = None
+    for net, vid in nets:
+        if a in net and (best is None or net.prefixlen > best[0]):
+            best = (net.prefixlen, vid)
+    return best[1] if best else None
+
+
+def site_vlans(s):
+    """(nazwy VLAN-ów {id: nazwa}, VLAN urządzeń kablowych {MAC: id}) ze wszystkich routerów; liczone raz na sesję bazy."""
+    c = s.info.get("site_vlans")
+    if c is None:
+        vn, mv, nets = {}, {}, []
+        for x in s.scalars(select(Inv).where(Inv.kind.in_(("vlan", "brh")))):
+            if x.kind == "brh" and (now() - x.updated).total_seconds() > 300:
+                continue
+            try:
+                d = json.loads(x.data)
+            except ValueError:
+                continue
+            if x.kind == "vlan":
+                n1, n2 = parse_vlan_txt(d.get("txt"))
+                for k, v in n1.items():
+                    vn.setdefault(k, v)
+                nets.extend(n2)
+            elif (d.get("vid") or "").strip().isdigit():
+                mv.setdefault((d.get("key") or "").upper(), int(d["vid"]))
+        c = s.info["site_vlans"] = (vn, mv, nets)
+    return c
+
+
+ARCH_FACTOR = {"smips": 0.5, "mipsbe": 0.5, "mmips": 0.7, "arm": 1.0, "arm64": 1.3, "x86": 1.5, "x86_64": 1.5, "tile": 0.5, "ppc": 0.6, "e500": 0.6}
+HW_REC_MIN = {"light": 30, "standard": 10, "strong": 1}  # rekomendowany najkrotszy interwal monitoringu (s) dla klasy; uzytkownik moze go przekroczyc
+
+
+def hw_profile(s, r):
+    """Profil sprzetowy routera: parametry z inwentarza systemu, klasa (lekka/standardowa/mocna) ze wskaznika rdzenie x MHz x wspolczynnik
+    architektury oraz pomiary (srednie CPU, czas zbierania danych, ruch WAN, rozmiar tabel). Pomiary maja pierwszenstwo przed klasa."""
+    row = s.scalar(select(Inv).where(Inv.router_id == r.id, Inv.kind == "sys"))
+    try:
+        d = json.loads(row.data) if row else {}
+    except ValueError:
+        d = {}
+    arch = (d.get("arch") or "").lower()
+    cores, mhz, mem = num(d.get("cpus")), num(d.get("mhz")), num(d.get("tm"))
+    points = round(cores * mhz * ARCH_FACTOR.get(arch, 1.0)) if cores and mhz else None
+    if points is None:
+        klass = "unknown"
+    elif points < 800 or (mem and mem <= 64 * 1024 * 1024):
+        klass = "light"
+    elif points < 3000:
+        klass = "standard"
+    else:
+        klass = "strong"
+    cpu_avg, cpu_max = s.execute(select(func.avg(Metric.cpu), func.max(Metric.cpu)).where(
+        Metric.router_id == r.id, Metric.ts > now() - dt.timedelta(minutes=30))).one()
+    cost = _ROUTER_COST.get(r.id) or []
+    gap = reporting_gap(r.id)
+    w = wan_info(s, r)[2]
+    rec = HW_REC_MIN.get(klass)
+    if cpu_avg is None:
+        verdict = "none"
+    elif cpu_avg >= 70:
+        verdict = "busy"
+    elif cpu_avg >= 40:
+        verdict = "mid"
+    else:
+        verdict = "ok"
+    return {"model": d.get("model") or "", "arch": arch, "cores": int(cores) if cores else None, "mhz": int(mhz) if mhz else None,
+            "mem_mb": round(mem / 1048576) if mem else None, "points": points, "klass": klass, "rec_min": rec,
+            "cpu_avg": round(cpu_avg, 1) if cpu_avg is not None else None, "cpu_max": round(cpu_max, 1) if cpu_max is not None else None,
+            "gms": round(statistics.median(cost), 1) if cost else None, "gap": round(gap, 1) if gap else None,
+            "wan": round((w.rx_mbps or 0) + (w.tx_mbps or 0), 1) if w else None,
+            "leases": int(num(d.get("dhn")) or 0), "arp": int(num(d.get("arpn")) or 0),
+            "faster": bool(gap and rec and gap < rec * 0.9), "verdict": verdict, "known": bool(d.get("arch"))}
+
+
 def inventory_view(s, r):
     names = device_names(s)
+    vnames, mvlan, vnets = site_vlans(s)
     # adresy monitorowanych routerów/AP, które są online - jeśli występują w DHCP tego routera, to na pewno są aktywne
     online_ips = {x.log_ip for x in s.scalars(select(Router)).all() if x.log_ip and x.online}
     rows = s.scalars(select(Inv).where(Inv.router_id == r.id)).all()
     by = {k: [] for k in INV_KINDS}
     upd = None
     for x in rows:
-        if x.kind in ("wifi", "wireless", "eth", "nbr", "brh", "cap") and (now() - x.updated).total_seconds() > 300:
+        if x.kind in ("wifi", "wireless", "eth", "nbr", "brh", "cap", "wg", "ppp") and (now() - x.updated).total_seconds() > 300:
             continue  # klient nie zgłaszany od 5 min - nie pokazuj "zamrożonego" odczytu
         try:
             d = json.loads(x.data)
@@ -1867,7 +2023,11 @@ def inventory_view(s, r):
         wname, wsub = device_label(mac, l.get("comment"), l.get("host"), names.get(oui.normalize(mac)))
         wifi.append({"mac": mac, "name": wname, "sub": wsub, "custom": oui.normalize(mac) in names,
                      "ip": l.get("ip") or d.get("last-ip") or d.get("lastip") or "-",
-                     "iface": d.get("interface") or d.get("iface", ""), "uptime": d.get("uptime") or "-", **wq})
+                     "iface": d.get("interface") or d.get("iface", ""), "uptime": d.get("uptime") or "-",
+                     "vlan": (int(num(d.get("vlan-id"))) if num(d.get("vlan-id")) else None)
+                     or vlan_by_ip(vnets, l.get("ip") or d.get("last-ip") or d.get("lastip")), **wq})
+    for w in wifi:
+        w["vname"] = vnames.get(w["vlan"], "") if w["vlan"] else ""
     wifi.sort(key=lambda w: (-(w["q"] if w["q"] is not None else -1), -(w["signal"] if w["signal"] is not None else -999)))
     wmacs = {w["mac"]: w for w in wifi}
     devices = []
@@ -1891,7 +2051,10 @@ def inventory_view(s, r):
         dname, dsub = device_label(mac, d.get("comment"), d.get("host"), names.get(oui.normalize(mac)))
         devices.append({"state": state, "name": dname, "host": dsub, "custom": oui.normalize(mac) in names, "ip": d.get("ip") or "-", "mac": mac,
                         "nodhcp": d.get("src") == "arp", "static": d.get("dyn") == "false", "last": d.get("last") or "-",
-                        "signal": w["signal"] if w else None, "sc": w["sc"] if w else ""})
+                        "signal": w["signal"] if w else None, "sc": w["sc"] if w else "",
+                        "vlan": (w["vlan"] if w else None) or mvlan.get(oui.normalize(mac)) or vlan_by_ip(vnets, d.get("ip"))})
+    for dv in devices:
+        dv["vname"] = vnames.get(dv.get("vlan"), "") if dv.get("vlan") else ""
     order = {"online": 0, "idle": 1, "offline": 2}
     devices.sort(key=lambda x: (order[x["state"]], x["name"].lower()))
     vpn = []
@@ -1997,6 +2160,8 @@ class SyslogProto(asyncio.DatagramProtocol):
     def datagram_received(self, data, addr):
         ip = addr[0]
         rid = _log_ipmap.get(ip)
+        if rid is not None and _SCOPE["local_only"] and not netguard.addr_allowed(ip, _SCOPE["nets"]):
+            rid = None  # przy zamkniętym zasięgu logi z adresów publicznych też są odrzucane
         if rid is None:
             c = _log_rejected.setdefault(ip, [0, None])
             c[0], c[1] = c[0] + 1, now()
@@ -2007,9 +2172,42 @@ class SyslogProto(asyncio.DatagramProtocol):
             _log_buf.append((rid, now(), data[:2000]))
 
 
+def scope_load(s):
+    _SCOPE["local_only"] = sget(s, "scope_local_only", "0") == "1"
+    _SCOPE["targets_private"] = sget(s, "scope_targets_private", "1") == "1"
+    _SCOPE["nets"] = netguard.parse_nets(sget(s, "scope_nets", ""))[0]
+    for k, key in PRIV_KEYS.items():
+        _PRIV[k] = sget(s, key, "1") == "1"
+    appver.set_enabled(_PRIV["update"])
+
+
+def priv_init(s):
+    """Przy pierwszym starcie: instalacja z routerami zachowuje dotychczasowe zapytania do internetu, nowa zaczyna bez nich."""
+    if sget(s, "priv_init"):
+        return
+    keep = "1" if s.scalar(select(func.count(Router.id))) else "0"
+    for key in PRIV_KEYS.values():
+        if not s.get(Setting, key):
+            sset(s, key, keep)
+    sset(s, "priv_init", "1")
+    s.commit()
+
+
+def scope_ctx(s):
+    """Dane karty Zasięg sieci: ustawienia, dodatkowe sieci i adresy, z których routery faktycznie łączą się z panelem."""
+    seen = []
+    for r in ordered_routers(s):
+        if r.log_ip:
+            seen.append({"name": r.name, "ip": r.log_ip, "ok": netguard.addr_allowed(r.log_ip, _SCOPE["nets"]),
+                         "local": netguard.is_local_addr(r.log_ip)})
+    return {"local_only": _SCOPE["local_only"], "targets_private": _SCOPE["targets_private"], "blocked": _SCOPE["blocked"],
+            "nets": sget(s, "scope_nets", ""), "seen": seen, "priv": dict(_PRIV),
+            "env_update": appver.ENABLED, "env_oui": OUI_AUTO}
+
 def refresh_ipmap():
     global _log_ipmap
     with Session(engine) as s:
+        scope_load(s)
         _log_ipmap = {r.log_ip: r.id for r in s.scalars(select(Router).where(Router.log_ip.is_not(None)))}
 
 
@@ -2048,6 +2246,80 @@ _PENDING_BANS = {"n": 0, "h": 1, "sent": 0.0}
 _NOTIF_NEXT = {}   # klucz zdarzenia -> czas (time.time()), przed którym nie ponawiamy próby po błędzie wysyłki (tylko to zdarzenie)
 _NOTIF_FAILS = {}  # klucz zdarzenia -> liczba kolejnych błędów (wydłuża przerwę: 15, 30, 60, 120 s)
 _NOTIF_STATS = {"check": 0.0, "sent": 0, "error": "", "error_ts": 0.0}  # do strony „Zgłoś problem”
+# stan serwera ntfy (sprawdzany co 2 min) i kolejka zdarzeń, których nie udało się wysłać, bo ntfy nie odpowiadał
+_NTFY_H = {"down": False, "fails": 0, "since": 0.0, "err": "", "checked": 0.0}
+_OUTBOX = []  # {"ek": klucz zdarzenia, "ev": zdarzenie, "ts": czas}; tylko w pamięci (po restarcie panelu znika)
+OUTBOX_MAX, OUTBOX_AGE = 20, 6 * 3600
+
+
+def _outbox_add(ek, ev):
+    _OUTBOX[:] = [x for x in _OUTBOX if x["ek"] != ek]
+    _OUTBOX.append({"ek": ek, "ev": ev, "ts": time.time()})
+    del _OUTBOX[:-OUTBOX_MAX]
+
+
+def _outbox_flush(cfg):
+    """Wysyła zaległe zdarzenia z dopiskiem (opóźnione). Zwraca liczbę wysłanych; przy pierwszym błędzie przerywa."""
+    sent = 0
+    for item in list(_OUTBOX):
+        if time.time() - item["ts"] > OUTBOX_AGE:
+            _OUTBOX.remove(item)
+            continue
+        ev = dict(item["ev"])
+        ev["title"] = i18n.translate(cfg["lang"], "notif.delayed") + " " + ev["title"]
+        ev["message"] = "%s [%s UTC]" % (ev["message"], (ev.get("time") or "")[11:16])
+        if notify.dispatch(cfg, ev):
+            break
+        _OUTBOX.remove(item)
+        sent += 1
+    return sent
+
+
+def ntfy_health():
+    """Co 2 min sprawdza serwer ntfy. Awarię (2 nieudane próby z rzędu) i powrót zapisuje w Dzienniku, awarię zgłasza też webhookiem,
+    a po powrocie wysyła zaległe zdarzenia i krótkie podsumowanie."""
+    h = _NTFY_H
+    with Session(engine) as s:
+        cfg = notif_cfg(s)
+        if not cfg["on"] or not (cfg["ntfy_url"] or "").strip() or not (cfg["ntfy_topic"] or "").strip():
+            h.update(down=False, fails=0, err="")
+            return
+        err = notify.check_ntfy(cfg["ntfy_url"])
+        h["checked"] = time.time()
+        if err:
+            h["fails"] += 1
+            h["err"] = err
+            if h["fails"] == 1:
+                h["since"] = time.time()
+            if h["fails"] >= 2 and not h["down"]:
+                h["down"] = True
+                log(s, "ntfy niedostępny", err[:200])
+                s.commit()
+                print("notify: ntfy server unreachable: %s" % err, flush=True)
+                if (cfg["hook_url"] or "").strip():
+                    ev = notif_event(cfg, "ntfy_down", "critical", "ntfy_down")
+                    e2 = notify.send_webhook(cfg["hook_url"], ev)
+                    if e2:
+                        print("notify: webhook about ntfy outage failed: %s" % e2, flush=True)
+            return
+        was_down, t0 = h["down"], h["since"]
+        h.update(down=False, fails=0, err="")
+        if was_down:
+            mins = max(1, int((time.time() - t0) // 60))
+            log(s, "ntfy znowu działa", "po %d min" % mins)
+            s.commit()
+            n = _outbox_flush(cfg)
+            notify.dispatch(cfg, notif_event(cfg, "ntfy_up", "info", "ntfy_up", min=mins, n=n))
+            print("notify: ntfy server is back after %d min, %d delayed events sent" % (mins, n), flush=True)
+        elif _OUTBOX:
+            _outbox_flush(cfg)
+
+
+def ntfy_down():
+    return _NTFY_H["down"]
+
+
+templates.env.globals["ntfy_down"] = ntfy_down
 
 
 def notif_cfg(s):
@@ -2089,6 +2361,8 @@ def _send_event(cfg, ek, ev):
         return False  # to zdarzenie czeka na ponowienie po błędzie; pozostałe idą normalnie
     errs = notify.dispatch(cfg, ev)
     if errs:
+        if any(e.startswith("ntfy:") for e in errs):
+            _outbox_add(ek, ev)  # ntfy nie przyjął: zdarzenie nie przepadnie, nawet gdy stan zdąży się zmienić przed powrotem serwera
         fails = _NOTIF_FAILS[ek] = _NOTIF_FAILS.get(ek, 0) + 1
         wait = min(120, 15 * 2 ** (fails - 1))
         _NOTIF_NEXT[ek] = time.time() + wait
@@ -2097,6 +2371,7 @@ def _send_event(cfg, ek, ev):
         return False
     _NOTIF_FAILS.pop(ek, None)
     _NOTIF_NEXT.pop(ek, None)
+    _OUTBOX[:] = [x for x in _OUTBOX if x["ek"] != ek]  # wysłane na świeżo: nie wysyłamy drugi raz jako opóźnione
     _NOTIF_STATS["sent"] += 1
     print("notify: sent %s: %s" % (ev["kind"], ev["message"]), flush=True)
     return True
@@ -2530,20 +2805,69 @@ def start_background_tasks():
         ("purge_iface_metrics", purge_iface_metrics, 300, 60, True),
         ("purge_logs", purge_logs, 3600, 90, True),
         ("oui_refresh", oui_refresh, 86400, 30, True),
+        ("ntfy_health", ntfy_health, 120, 45, False),
     ]
     tasks = [asyncio.create_task(_periodic(*j[:4], heavy=j[4])) for j in jobs]
     tasks += [asyncio.create_task(_ingest_loop()), asyncio.create_task(_speed_loop()), asyncio.create_task(notify_loop())]
     return tasks
 
 
+def caddy_targets():
+    """Adresy panelu administracyjnego Caddy do wypróbowania po kolei: (adres bazowy, ścieżka gniazda lub None).
+    Po przejściu na gniazdo unix stary Caddy z zapisaną (--resume) konfiguracją słucha jeszcze na TCP, więc ten adres jest rezerwowy."""
+    if CADDY.startswith("unix:"):
+        sock = CADDY[5:]
+        if sock.startswith("//"):
+            sock = sock[1:]
+        return [("http://caddy", sock), (CADDY_LEGACY, None)]
+    return [(CADDY, None)]
+
+
+def caddy_call(method, path, timeout=15, **kw):
+    """Zapytanie do panelu administracyjnego Caddy; zwraca odpowiedź albo zgłasza ostatni błąd połączenia."""
+    last = None
+    for base, sock in caddy_targets():
+        try:
+            tr_ = httpx.HTTPTransport(uds=sock) if sock else None
+            with httpx.Client(base_url=base, timeout=timeout, transport=tr_) as c:
+                return c.request(method, path, **kw)
+        except Exception as e:
+            last = e
+    raise last
+
+
+def caddy_load(cfg, timeout=15):
+    """Wysyła konfigurację do Caddy (POST /load)."""
+    return caddy_call("POST", "/load", timeout, content=cfg.encode(), headers={"Content-Type": "text/caddyfile"})
+
+
+def caddy_running_hosts():
+    """Domeny z konfiguracji, którą Caddy obsługuje teraz (pusty zbiór, gdy brak albo nie da się odczytać)."""
+    try:
+        r = caddy_call("GET", "/config/apps/http/servers", 8)
+        return caddyhosts.hosts_from(r.json()) if r.status_code == 200 else set()
+    except Exception:
+        return set()
+
+
 async def push_caddy_config():
+    before = None
     for _ in range(40):
         try:
+            if before is None:
+                before = await run_in_threadpool(caddy_running_hosts)
             with Session(engine) as s:
                 cfg = caddyfile(sget(s, "domain"), sget(s, "email"))
-            async with httpx.AsyncClient(timeout=10) as c:
-                r = await c.post(CADDY + "/load", content=cfg.encode(), headers={"Content-Type": "text/caddyfile"})
+            r = await run_in_threadpool(caddy_load, cfg, 10)
             if r.status_code == 200:
+                after = await run_in_threadpool(caddy_running_hosts)
+                lost = sorted(before - after)
+                if lost:  # np. własne bloki dopisane kiedyś do Caddyfile, których nie ma w sites/
+                    msg = "po wysłaniu konfiguracji Caddy przestał obsługiwać: %s. Jeśli to Twoje strony, przenieś ich bloki do sites/<nazwa>.caddy" % ", ".join(lost[:10])
+                    print("caddy: " + msg, flush=True)
+                    with Session(engine) as s:
+                        log(s, "caddy", msg)
+                        s.commit()
                 return
         except Exception:
             pass
@@ -3932,6 +4256,8 @@ def vtuple(v):
 
 
 def latest_version(major, channel):
+    if not _PRIV["ros"]:
+        return None  # Prywatność: panel nie pyta serwera MikroTika o najnowszą wersję
     key = (major, channel)
     c = _VER.get(key)
     if c and time.time() - c[1] < (6 * 3600 if c[0] else 1800):
@@ -4331,6 +4657,14 @@ def _diag_notify(s):
     out.append("- Rules: router offline %s (after %d min), internet down %s (after %d min), backup %s, auto-ban %s" % (
         "on" if c["r_offline"] else "off", c["offline_min"], "on" if c["r_inet"] else "off", c["inet_min"],
         "on" if c["r_backup"] else "off", "on" if c["r_ban"] else "off"))
+    out.append("- Privacy: internet queries - panel update check %s, RouterOS version check %s, OUI auto-download %s" % tuple(
+        "on" if v else "off" for v in (appver.enabled(), _PRIV["ros"], _PRIV["oui"] and OUI_AUTO)))
+    out.append("- Network scope: router data %s (blocked %d requests), server-initiated connections %s" % (
+        "from private networks and %d extra" % len(_SCOPE["nets"]) if _SCOPE["local_only"] else "from anywhere", _SCOPE["blocked"],
+        "to private addresses only" if _SCOPE["targets_private"] else "unrestricted"))
+    out.append("- ntfy server: %s; delayed events waiting: %d" % (
+        ("DOWN since %s (%s)" % (ago(_NTFY_H["since"]), _NTFY_H["err"])) if _NTFY_H["down"] else ("ok (checked %s)" % ago(_NTFY_H["checked"]) if _NTFY_H["checked"] else "not checked yet"),
+        len(_OUTBOX)))
     out.append("- Last check: %s; sent since start: %d; last error: %s" % (
         ago(_NOTIF_STATS["check"]), _NOTIF_STATS["sent"],
         ("%s (%s)" % (_NOTIF_STATS["error"][:80], ago(_NOTIF_STATS["error_ts"]))) if _NOTIF_STATS["error"] else "none"))
@@ -4511,7 +4845,11 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$", re.I)
 
 
 def caddyfile(domain, email):
-    g = "{\n\tadmin 0.0.0.0:2019 {\n\t\torigins caddy:2019\n\t}\n"
+    if CADDY.startswith("unix:"):
+        # panel administracyjny tylko przez gniazdo we wspólnym wolumenie (app i caddy), bez portu w sieci Dockera
+        g = "{\n\tadmin unix/%s\n" % (CADDY[5:] if CADDY[5:].startswith("/") else "/" + CADDY[5:])
+    else:
+        g = "{\n\tadmin 0.0.0.0:2019 {\n\t\torigins caddy:2019\n\t}\n"
     if email:
         g += "\temail %s\n" % email
     g += "}\n"
@@ -4519,6 +4857,8 @@ def caddyfile(domain, email):
     out = g + ":80 {\n" + body + "}\n"
     if domain:
         out += "%s {\n%s}\n" % (domain, body)
+    if CADDY_EXTRA and not re.search(r"[\s{}]", CADDY_EXTRA):
+        out += "import %s\n" % CADDY_EXTRA  # strony z katalogu sites/ (Caddy rozwija import sam; brak plików to tylko ostrzeżenie)
     return out
 
 
@@ -4608,7 +4948,9 @@ def settings_view(request, s, msg="", ok=True):
         "off_mult": offline_mult(s), "topo_enabled": topo_on(s),
         "thr_rows": [{"id": r.id, "name": r.name, "gap": reporting_gap(r.id), "auto_nr": auto_no_response(r.id),
                       "auto_off": auto_offline(r.id), "own_nr": _THR.get(r.id, {}).get("nr"), "own_off": _THR.get(r.id, {}).get("off"),
-                      "eff_nr": no_response_after(r.id), "eff_off": online_after(r.id)} for r in ordered_routers(s)], "nf": notif_view(s), "langs": i18n.languages(),
+                      "eff_nr": no_response_after(r.id), "eff_off": online_after(r.id)} for r in ordered_routers(s)], "nf": notif_view(s), "scope": scope_ctx(s), "quiet_fetch": sget(s, "quiet_fetch", "1") == "1", "ntfy_h": {"down": _NTFY_H["down"], "err": _NTFY_H["err"], "outbox": len(_OUTBOX),
+                 "since": dt.datetime.utcfromtimestamp(_NTFY_H["since"]).strftime("%Y-%m-%dT%H:%M:%S") if _NTFY_H["since"] else "",
+                 "checked": dt.datetime.utcfromtimestamp(_NTFY_H["checked"]).strftime("%Y-%m-%dT%H:%M:%S") if _NTFY_H["checked"] else ""}, "langs": i18n.languages(),
         "mutes": [{"pat": m["pat"], "rid": m.get("rid"), "ts": m.get("ts", ""),
                    "router": next((r.name for r in ordered_routers(s) if r.id == m.get("rid")), "?")} for m in mutes_get(s)],
         "speed_router": sget(s, "speed_router"), "speed_time": SPEED_TIME[:5],
@@ -4637,6 +4979,8 @@ _KIND_RULES = [
     ("laptop", r"laptop|notebook|macbook|(^|[^a-z])pc([^a-z]|$)|desktop|thinkpad|dell|lenovo|asustek|microsoft|intel|liteon|surface"),
     ("server", r"(^|[^a-z])nas([^a-z]|$)|server|synology|qnap|raspberry|proxmox|ubiquiti"),
     ("phone", r"apple|samsung"),
+    ("laptop", r"msft"),       # class-id Windowsa: "MSFT 5.0"
+    ("iot", r"udhcp"),         # klient DHCP z BusyBoxa: urządzenia wbudowane
 ]
 
 
@@ -4644,13 +4988,31 @@ FAIL_WINDOW_MIN = 15  # okno, w którym liczymy nieudane próby połączenia z W
 FAIL_MIN_TRIES = 3
 
 
-def device_kind(name, vendor=""):
-    """Zgadywany typ urządzenia (ikona na mapie) z nazwy i producenta; 'other', gdy nic nie pasuje."""
-    s = ("%s %s" % (name or "", vendor or "")).lower()
+def device_kind(name, vendor="", cid=""):
+    """Zgadywany typ urządzenia (ikona na mapie) z nazwy, producenta i class-id z DHCP (opcja 60); 'other', gdy nic nie pasuje."""
+    s = ("%s %s %s" % (name or "", vendor or "", cid or "")).lower()
     for kind, rx in _KIND_RULES:
         if re.search(rx, s):
             return kind
     return "other"
+
+
+def nbr_vendor(d):
+    """Producent sąsiada spoza panelu: z opisu systemu (np. UniFi), platformy albo początku adresu MAC."""
+    txt = " ".join((d.get("sd") or "", d.get("pl") or "", d.get("id") or "", d.get("bd") or "")).lower()
+    if re.search(r"ubiquiti|unifi|ubnt|(^|[^a-z])(uap|usw|udm|uxg|usg)([^a-z]|$)", txt):
+        return "Ubiquiti"
+    if "mikrotik" in txt or "routeros" in txt:
+        return "MikroTik"
+    return OUI.lookup(d.get("mac") or "") or (d.get("pl") or "")
+
+
+def nbr_model(d):
+    """Model sąsiada: pole board (MikroTik), a gdy go brak, początek opisu systemu bez numerów wersji."""
+    if d.get("bd"):
+        return d["bd"]
+    sd = (d.get("sd") or "").split(",")[0].strip()
+    return sd[:40]
 
 
 def _port_rank(d):
@@ -4675,8 +5037,8 @@ def topology_view(s, admin=False):
     info = {r.id: sys_info(s, r) for r in routers}
     by_ident = {r.ident.strip().lower(): r for r in routers if r.ident}
     by_ip = {r.log_ip: r for r in routers if r.log_ip}
-    inv = {r.id: {"nbr": {}, "wifi": [], "dhcp": {}, "brh": {}, "cap": ""} for r in routers}
-    for x in s.scalars(select(Inv).where(Inv.kind.in_(("nbr", "wifi", "wireless", "dhcp", "brh", "cap")))):
+    inv = {r.id: {"nbr": {}, "wifi": [], "dhcp": {}, "brh": {}, "cap": "", "vlan": ""} for r in routers}
+    for x in s.scalars(select(Inv).where(Inv.kind.in_(("nbr", "wifi", "wireless", "dhcp", "brh", "cap", "vlan")))):
         if x.router_id not in inv or (x.kind != "dhcp" and (now() - x.updated).total_seconds() > 300):
             continue
         try:
@@ -4693,11 +5055,19 @@ def topology_view(s, admin=False):
             inv[x.router_id]["brh"][(d.get("key") or "").upper()] = d
         elif x.kind == "cap":
             inv[x.router_id]["cap"] = d.get("txt") or ""
+        elif x.kind == "vlan":
+            inv[x.router_id]["vlan"] = d.get("txt") or ""
         elif x.kind == "dhcp":
             if d.get("src") != "arp":
                 slot["dhcp"][(d.get("key") or "").upper()] = d
         else:
             slot["wifi"].append((x.updated, d))
+    vlan_names, vlan_nets = {}, []  # id VLAN -> nazwa z /interface vlan ("vlan10-LAN" -> "LAN"); sieci IP interfejsów VLAN
+    for r in routers:
+        n1, n2 = parse_vlan_txt(inv[r.id]["vlan"])
+        for k, v in n1.items():
+            vlan_names.setdefault(k, v)
+        vlan_nets.extend(n2)
     # sąsiedzi -> połączenia między monitorowanymi routerami albo niemonitorowane urządzenia
     adj, other = {r.id: {} for r in routers}, {r.id: [] for r in routers}
     for r in routers:
@@ -4746,7 +5116,7 @@ def topology_view(s, admin=False):
     def base_if(d):
         return re.sub(r"-virtual\d+$", "", d.get("interface") or d.get("iface") or "")
 
-    radio_ap = {}  # tabela radiów kontrolera CAPsMAN: interfejs "cap-wifi1" -> AP (pole cap="Parter@10.12.12.13": identity@adres)
+    radio_ap = {}  # tabela radiów kontrolera CAPsMAN: interfejs "cap-wifi1" -> AP (pole cap="Garage@192.168.88.3": identity@adres)
     for r in routers:
         for part in (inv[r.id]["cap"] or "").split(";"):
             if "=" not in part:
@@ -4784,8 +5154,9 @@ def topology_view(s, admin=False):
         wq = wifi_quality(d)
         clients[rid].append({"mac": mac, "name": name if name != "-" else mac, "sub": sub, "ip": l.get("ip") or d.get("last-ip") or "",
                              "iface": d.get("interface") or d.get("iface", ""), "q": wq["q"], "qc": wq["qc"], "qlabel": wq["qlabel"],
-                             "kind": device_kind(name, OUI.lookup(mac)),
-                             "signal": wq["signal"], "sc": wq["sc"]})
+                             "kind": device_kind(name, OUI.lookup(mac), l.get("cid")),
+                             "signal": wq["signal"], "sc": wq["sc"],
+                             "vlan": num(d.get("vlan-id")) or vlan_by_ip(vlan_nets, l.get("ip") or d.get("last-ip"))})
     for lst in clients.values():
         lst.sort(key=lambda c: (-(c["q"] if c["q"] is not None else -1), c["name"].lower()))
     # urządzenia na kablu: tabela hostów bridge (bez Wi-Fi, bez portów z sąsiadami/trunków i bez samych routerów)
@@ -4800,8 +5171,32 @@ def topology_view(s, admin=False):
             l = leases.get(mac, {})
             name, sub = device_label(mac, l.get("comment"), l.get("host"), names.get(oui.normalize(mac)))
             wired[r.id].append({"mac": mac, "name": name if name != "-" else mac, "sub": sub, "ip": l.get("ip") or "", "port": port,
-                                "kind": device_kind(name, OUI.lookup(mac))})
+                                "kind": device_kind(name, OUI.lookup(mac), l.get("cid")),
+                                "vlan": num(d.get("vid")) or vlan_by_ip(vlan_nets, l.get("ip"))})
         wired[r.id].sort(key=lambda c: c["name"].lower())
+    # grupy: kilka urządzeń na jednym porcie (serwer z maszynami wirtualnymi, switch) rysujemy jako jedno pudełko z nazwą do zmiany
+    VM_OUI = ("BC:24:11", "52:54:00", "00:50:56", "00:0C:29", "00:15:5D", "08:00:27", "00:16:3E")
+    group_names = {}
+    try:
+        group_names = json.loads(sget(s, "topo_groups", "{}") or "{}")
+    except ValueError:
+        pass
+    groups = {r.id: [] for r in routers}
+    for r in routers:
+        by_port = {}
+        for w in wired[r.id]:
+            by_port.setdefault(w["port"], []).append(w)
+        single = []
+        for port, items in sorted(by_port.items()):
+            if len(items) < 2:
+                single.extend(items)
+                continue
+            vm = any(w["mac"].startswith(VM_OUI) for w in items)
+            key = "%d|%s" % (r.id, port)
+            groups[r.id].append({"key": key, "rid": r.id, "port": port, "vm": vm, "n": len(items), "items": items,
+                                 "name": group_names.get(key) or (tr("topo.group_server") if vm else tr("topo.group_switch") % port),
+                                 "custom": key in group_names})
+        wired[r.id] = single
     # urządzenia, które próbują się połączyć z Wi-Fi i nie mogą (błędne hasło albo obca próba): powtarzające się błędy uwierzytelnienia w logach
     failed = {r.id: [] for r in routers}
     since = now() - dt.timedelta(minutes=FAIL_WINDOW_MIN)
@@ -4821,7 +5216,7 @@ def topology_view(s, admin=False):
         name, sub = device_label(mac, l.get("comment"), l.get("host"), names.get(mac))
         failed[rid].append({"mac": mac, "name": name if name != "-" else mac, "sub": sub, "tries": n_try,
                             "last": last.isoformat(timespec="seconds"), "known": bool(l or names.get(mac)),
-                            "kind": device_kind(name, OUI.lookup(mac))})
+                            "kind": device_kind(name, OUI.lookup(mac), l.get("cid"))})
     seen_nbr, visited = set(), set()
 
     def node(r, up_port="", parent_port=""):
@@ -4836,22 +5231,22 @@ def topology_view(s, admin=False):
             if mac in seen_nbr:
                 continue
             seen_nbr.add(mac)
-            nb.append({"type": "nbr", "name": d.get("id") or mac, "model": d.get("bd") or d.get("pl") or "", "port": _nbr_port(d),
-                       "ip": d.get("ip") or ""})
+            nb.append({"type": "nbr", "name": d.get("id") or mac, "model": nbr_model(d) or d.get("pl") or "", "vendor": nbr_vendor(d),
+                       "port": _nbr_port(d), "ip": d.get("ip") or ""})
         si = info[r.id]
         return {"type": "router", "id": r.id, "name": r.name, "model": si["model"], "online": r.online, "upg": r.upgrading,
                 "edge": bool(r.edge), "gw": bool(r.edge or si["dhcp"]), "manager": si["manager"], "up_port": up_port, "parent_port": parent_port,
-                "clients": clients[r.id], "wired": wired[r.id], "failed": failed[r.id], "children": kids + nb[:20], "more": max(0, len(nb) - 20)}
+                "clients": clients[r.id], "wired": wired[r.id], "groups": groups[r.id], "failed": failed[r.id], "children": kids + nb[:20], "more": max(0, len(nb) - 20)}
     by_name = {r.id: r for r in routers}
     roots = [r for r in routers if r.edge] or [max(routers, key=lambda r: len(adj[r.id]))]
     trees = [node(r) for r in roots if r.id not in visited]
     orphans = [node(r) for r in routers if r.id not in visited]
     root = {"type": "inet", "children": trees}
     return {"root": root, "orphans": orphans, "has_nbr": any(inv[r.id]["nbr"] for r in routers),
-            "graph": topology_graph(s, root, orphans, admin)}
+            "graph": topology_graph(s, root, orphans, admin, vlan_names)}
 
 
-def topology_graph(s, root, orphans, admin=False):
+def topology_graph(s, root, orphans, admin=False, vlan_names=None):
     """Płaska lista węzłów i połączeń do rysowania mapy w przeglądarce (układ liczy przeglądarka)."""
     bps = {}
     for rid in {n for n in _tree_router_ids(root) | _tree_router_ids({"children": orphans})}:
@@ -4873,7 +5268,7 @@ def topology_graph(s, root, orphans, admin=False):
         else:
             cnt[0] += 1
             nid = "x%d" % cnt[0]
-            nodes.append({"id": nid, "type": "nbr", "name": n["name"], "sub": n["model"], "ip": n["ip"], "depth": depth})
+            nodes.append({"id": nid, "type": "nbr", "name": n["name"], "sub": n["model"], "vendor": n.get("vendor", ""), "ip": n["ip"], "depth": depth})
         if parent:
             pid, pn = parent
             port = n.get("parent_port") if n["type"] == "router" else n.get("port")
@@ -4887,13 +5282,22 @@ def topology_graph(s, root, orphans, admin=False):
             for c in n["clients"]:
                 cid = "c" + c["mac"]
                 nodes.append({"id": cid, "type": "client", "name": c["name"], "sub": c["sub"], "ip": c["ip"], "mac": c["mac"], "iface": c["iface"],
-                              "qc": c["qc"], "q": c["qlabel"], "signal": c["signal"], "kind": c["kind"], "depth": depth + 1})
+                              "qc": c["qc"], "q": c["qlabel"], "signal": c["signal"], "kind": c["kind"], "vlan": int(c["vlan"]) if c.get("vlan") else None,
+                              "depth": depth + 1})
                 links.append({"s": nid, "t": cid, "wifi": True})
             for w in n["wired"]:
                 wid = "w" + w["mac"]
                 nodes.append({"id": wid, "type": "client", "wired": True, "name": w["name"], "sub": w["sub"], "ip": w["ip"], "mac": w["mac"],
-                              "port": w["port"], "kind": w["kind"], "qc": "", "signal": None, "depth": depth + 1})
+                              "port": w["port"], "kind": w["kind"], "qc": "", "signal": None, "depth": depth + 1,
+                              "vlan": int(w["vlan"]) if w.get("vlan") else None})
                 links.append({"s": nid, "t": wid, "wired": True})
+            for g in n["groups"]:
+                gid = "g%d_%s" % (n["id"], re.sub(r"[^A-Za-z0-9]", "", g["port"]))
+                nodes.append({"id": gid, "type": "group", "name": g["name"], "key": g["key"], "port": g["port"], "vm": g["vm"], "n": g["n"],
+                              "custom": g["custom"], "depth": depth + 1,
+                              "items": [{"name": w["name"], "kind": w["kind"], "ip": w["ip"], "vlan": int(w["vlan"]) if w.get("vlan") else None}
+                                        for w in g["items"][:40]]})
+                links.append({"s": nid, "t": gid, "wired": True})
             for f in n["failed"]:
                 fid = "f" + f["mac"]
                 nodes.append({"id": fid, "type": "client", "failed": True, "name": f["name"], "sub": f["sub"], "mac": f["mac"], "tries": f["tries"],
@@ -4915,6 +5319,8 @@ def topology_graph(s, root, orphans, admin=False):
     PPP = {"l2tp": "L2TP", "sstp": "SSTP", "ovpn": "OpenVPN", "pptp": "PPTP"}
     sess = []  # (router_id, protokół, klucz, nazwa, tekst do dopasowania, adres zdalny, aktywna, opis)
     for x in s.scalars(select(Inv).where(Inv.kind.in_(("wg", "ppp", "ipsec")), Inv.router_id.in_(list(rids)))):
+        if (now() - x.updated).total_seconds() > 600:
+            continue  # skrypt VPN nie działa (router nie ma już VPN) albo router milczy: nie rysujemy starych połączeń
         try:
             d = json.loads(x.data)
         except ValueError:
@@ -4975,7 +5381,9 @@ def topology_graph(s, root, orphans, admin=False):
     annotate(root)
     for o in orphans:
         annotate(o)
-    return {"nodes": nodes, "links": links}
+    ids = {n.get("vlan") for n in nodes if n.get("vlan")} | {i.get("vlan") for n in nodes for i in n.get("items", []) if i.get("vlan")}
+    vlans = [{"id": v, "name": (vlan_names or {}).get(v, "")} for v in sorted(ids)]
+    return {"nodes": nodes, "links": links, "vlans": vlans}
 
 
 def _tree_router_ids(n):
@@ -4983,6 +5391,26 @@ def _tree_router_ids(n):
     for c in n.get("children", []):
         out |= _tree_router_ids(c)
     return out
+
+
+@app.post("/api/topology/group", dependencies=[Depends(admin)])
+def topology_group_name(key: str = Form(), name: str = Form(""), s: Session = Depends(db)):
+    """Własna nazwa grupy urządzeń na porcie routera (np. 'Serwer'); pusta nazwa przywraca domyślną."""
+    if not re.fullmatch(r"\d+\|[\w\-./: ]{1,40}", key):
+        return JSONResponse({"ok": False}, 400)
+    try:
+        names = json.loads(sget(s, "topo_groups", "{}") or "{}")
+    except ValueError:
+        names = {}
+    name = " ".join(name.split())[:40]
+    if name:
+        names[key] = name
+    else:
+        names.pop(key, None)
+    sset(s, "topo_groups", json.dumps(names, ensure_ascii=False))
+    log(s, "nazwa grupy w topologii", "%s: %s" % (key, name or "(domyślna)"))
+    s.commit()
+    return {"ok": True}
 
 
 @app.get("/topology", dependencies=[Depends(user)])
@@ -4999,6 +5427,44 @@ def settings_topology(request: Request, on: str = Form(""), s: Session = Depends
     s.commit()
     _TOPO_ON[1] = 0
     return settings_view(request, s, (tr("msg.topo_on") if on == "1" else tr("msg.topo_off")) + " " + tr("msg.wl_paste"), True)
+
+
+@app.post("/settings/scope", dependencies=[Depends(admin)])
+def settings_scope(request: Request, local_only: str = Form(""), targets_private: str = Form(""), nets: str = Form(""), s: Session = Depends(db)):
+    parsed, bad = netguard.parse_nets(nets)
+    if bad:
+        return settings_view(request, s, tr("msg.scope_bad_nets", v=", ".join(bad[:5])), False)
+    sset(s, "scope_nets", " ".join(str(n) for n in parsed))
+    sset(s, "scope_local_only", "1" if local_only == "1" else "0")
+    sset(s, "scope_targets_private", "1" if targets_private == "1" else "0")
+    log(s, "zasięg sieci", "dane od routerów: %s; połączenia z serwera: %s" % (
+        "tylko sieci prywatne" if local_only == "1" else "bez ograniczeń", "tylko adresy prywatne" if targets_private == "1" else "bez ograniczeń"))
+    s.commit()
+    scope_load(s)
+    return settings_view(request, s, tr("msg.scope_saved"), True)
+
+
+@app.post("/settings/quietfetch", dependencies=[Depends(admin)])
+def settings_quietfetch(request: Request, on: str = Form(""), s: Session = Depends(db)):
+    sset(s, "quiet_fetch", "1" if on == "1" else "0")
+    log(s, "log routera", "wpisy fetch w logu pamięci routera: %s" % ("ukryte" if on == "1" else "widoczne"))
+    s.commit()
+    return settings_view(request, s, tr("msg.quiet_saved"), True)
+
+
+@app.post("/settings/privacy", dependencies=[Depends(admin)])
+def settings_privacy(request: Request, mode: str = Form(""), update: str = Form(""), ros: str = Form(""), oui_auto: str = Form(""),
+                     s: Session = Depends(db)):
+    if mode == "local":
+        update = ros = oui_auto = ""
+        sset(s, "scope_targets_private", "1")
+    for k, v in (("update", update), ("ros", ros), ("oui", oui_auto)):
+        sset(s, PRIV_KEYS[k], "1" if v == "1" else "0")
+    log(s, "prywatność", "zapytania do internetu: aktualizacje panelu %s, wersje RouterOS %s, rejestr producentów %s" % tuple(
+        "tak" if v == "1" else "nie" for v in (update, ros, oui_auto)))
+    s.commit()
+    scope_load(s)
+    return settings_view(request, s, tr("msg.priv_local" if mode == "local" else "msg.priv_saved"), True)
 
 
 @app.post("/settings/blacklist", dependencies=[Depends(admin)])
@@ -5229,8 +5695,7 @@ def settings_save(request: Request, domain: str = Form(""), email: str = Form(""
     if email and not EMAIL_RE.match(email):
         return settings_view(request, s, tr("msg.mail_bad"), False)
     try:
-        r = httpx.post(CADDY + "/load", content=caddyfile(domain, email).encode(),
-                       headers={"Content-Type": "text/caddyfile"}, timeout=15)
+        r = caddy_load(caddyfile(domain, email))
     except Exception as e:
         return settings_view(request, s, tr("msg.caddy_conn", err=e), False)
     if r.status_code != 200:

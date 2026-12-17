@@ -19,12 +19,13 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      CADDY_ADMIN: http://caddy:2019
+      CADDY_ADMIN: unix:/run/caddy-admin/admin.sock
       SYSLOG_PORT: ${SYSLOG_PORT:-514}
     ports:
       - "${SYSLOG_PORT:-514}:5514/udp"
     volumes:
       - ./backups:/backups
+      - caddyadmin:/run/caddy-admin
     depends_on:
       db:
         condition: service_healthy
@@ -53,12 +54,16 @@ services:
       - "${HTTPS_PORT:-443}:443/udp"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./sites:/etc/caddy/sites:ro
       - caddydata:/data
       - caddyconfig:/config
-    command: caddy run --config /etc/caddy/Caddyfile --adapter caddyfile --resume
+      - caddyadmin:/run/caddy-admin
+    # panel administracyjny Caddy tylko przez gniazdo we wspólnym wolumenie z aplikacją; stare gniazdo po awarii jest usuwane przed startem
+    command: ["sh", "-c", "rm -f /run/caddy-admin/admin.sock; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile --resume"]
     depends_on:
       - app
 volumes:
   dbdata:
   caddydata:
   caddyconfig:
+  caddyadmin:

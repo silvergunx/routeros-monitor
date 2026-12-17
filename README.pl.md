@@ -60,6 +60,16 @@ Interfejs jest dostępny po polsku i angielsku, działa w trybie jasnym i ciemny
 - automatyczne kopie zapasowe bazy z pobieraniem i usuwaniem w panelu oraz opcjonalnym limitem rozmiaru przechowywanych kopii
 - HTTPS jednym kliknięciem: podajesz domenę w Ustawieniach, certyfikat Let's Encrypt wystawia się sam (Caddy)
 
+## Zasady projektu
+
+RouterOS Monitor jest darmowy, ma otwarty kod (MIT) i tak ma pozostać. Opiera się na kilku założeniach:
+
+- **Przyjazny dla początkujących.** Nie trzeba znać RouterOS, żeby dostać użyteczny obraz swojej sieci: jedna komenda do wklejenia, komunikaty prostym językiem, rozsądne ustawienia domyślne i krótkie wyjaśnienie wszędzie tam, gdzie pojęcie jest nowe.
+- **Bez ingerencji w bezpieczeństwo.** Aplikacja nigdy nie zna haseł do routerów i sama nie zmienia firewalla. Wszystko, co instaluje na routerze, jest wypisane w [docs/ROUTERY.md](docs/ROUTERY.md) i łatwo to usunąć.
+- **Pozytywne zaskoczenie.** Dobre ustawienia domyślne, automatyczne wykrywanie zamiast ręcznej konfiguracji i wizualizacje, dzięki którym sieć widać na pierwszy rzut oka.
+- **Darmowy i otwarty, bez ukrytych elementów.** Bez telemetrii, bez płatnego wariantu i bez zamkniętych składników w obrazie (opcjonalne programy innych autorów są wypisane w [THIRD_PARTY.md](THIRD_PARTY.md)).
+- **Nauka i dzielenie się wiedzą.** RouterOS pozwala mieć za rozsądną cenę monitoring z rodziny rozwiązań, które zwykle kojarzą się z big data. Chcemy, żeby jak najwięcej osób mogło się z tego uczyć i dzielić tym, co zbudują, więc kod, dokumentacja i uzasadnienia są publiczne. Pytania, pomysły i pomoc są mile widziane.
+
 ## Wymagania
 
 - serwer z Linuksem (testowane na Ubuntu 26.04 LTS) i Dockerem z wtyczką Compose
@@ -115,14 +125,25 @@ docker compose pull
 docker compose up -d
 ```
 
+**Przed podmianą plików, jeśli dopisałeś własne bloki stron do `Caddyfile`** (dotyczy wydania, które wprowadziło `sites/`; nowy `Caddyfile` nadpisuje ten plik):
+1. Zrób kopię: `cp Caddyfile Caddyfile.bak`.
+2. Przenieś własne bloki stron (wszystko poza blokiem globalnym, `:80` i domeną panelu) do `sites/<nazwa>.caddy`.
+3. Dopiero potem podmień pliki i uruchom `docker compose up -d`.
+4. Sprawdź swoje strony.
+
+Bez tego kroku te strony przestaną działać po aktualizacji, bo nowy `Caddyfile` ich nie zawiera.
+
 Droga A aktualizuje tylko **obraz aplikacji**. Pliki obok `docker-compose.yml` (`docker-compose.yml`, `backup.sh`, `Caddyfile`) nie są częścią obrazu.
 Gdy notatki wydania mówią, że któryś się zmienił, pobierz go ponownie (poniżej `main` dla wersji `stable`; dla beta użyj `develop`):
 ```
 cd routeros-monitor
 curl -fsSL https://raw.githubusercontent.com/silvergunx/routeros-monitor/main/backup.sh -o backup.sh
 curl -fsSL https://raw.githubusercontent.com/silvergunx/routeros-monitor/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/silvergunx/routeros-monitor/main/Caddyfile -o Caddyfile
+mkdir -p sites
 docker compose up -d
 ```
+`Caddyfile` i `docker-compose.yml` zmieniły się w wydaniu, które wprowadziło `sites/` i gniazdo administracyjne Caddy (patrz changelog): pobierz oba pliki i utwórz katalog `sites/` jak wyżej.
 (Własny `.env` zostaje; nowe zmienne mają wartości domyślne.) W drodze B `git pull` odświeża te pliki za Ciebie.
 
 **Droga B: budowa z kodu**
@@ -169,6 +190,29 @@ Wersje testowe (`-beta`) widzą też wydania testowe. Wyłączysz to przez `UPDA
 
 Nie używaj znaku `$` w wartościach (Compose traktuje go jako zmienną).
 Pozostałe ustawienia (interwał odczytu, test prędkości, whitelista, kolejność routerów, HTTPS) są w panelu w zakładce **Ustawienia**.
+
+## Dodatkowe strony w Caddy
+
+Gdy kontener `caddy` jest jedynym wejściem z internetu na hoście, może obsługiwać nie tylko panel, ale też inne kontenery dołączone do sieci
+compose albo serwery w sieci lokalnej. Każdą stronę wpisz do osobnego pliku `sites/nazwa.caddy`, np.:
+
+```
+# sites/example.caddy
+example.com {
+	reverse_proxy some-container:8080
+}
+```
+
+Pliki są dołączane **po** konfiguracji generowanej przez aplikację (jej domena i ustawienia HTTPS), przy każdym starcie kontenera `app` i przy
+każdym zapisie ustawień HTTPS, więc restart ich już nie usuwa. Zostają tylko na Twoim serwerze (`sites/*.caddy` jest w `.gitignore`).
+Brak katalogu `sites/` albo pusty katalog nie przeszkadza. Zastosowanie zmiany bez restartu:
+
+```
+docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile --address unix//run/caddy-admin/admin.sock
+```
+
+Ta komenda przeładowuje statyczny `Caddyfile`, w którym nie ma domeny panelu; zapis ustawień HTTPS w panelu (albo restart `app`) wysyła pełną konfigurację ponownie.
+Panel administracyjny Caddy nie jest już portem w sieci: to gniazdo we wspólnym wolumenie widocznym tylko dla kontenerów `app` i `caddy`, więc inne kontenery dołączone do sieci nie przepiszą konfiguracji Caddy.
 
 ## Kopie zapasowe
 
@@ -221,6 +265,7 @@ Interfejs działa po polsku i angielsku (przełącznik PL / EN w menu i na ekran
 | Dokument | Co zawiera |
 |---|---|
 | [Releases](https://github.com/silvergunx/routeros-monitor/releases) i [CHANGELOG.pl.md](CHANGELOG.pl.md) | co zmieniło się w każdej wersji i co trzeba zrobić na routerach lub serwerze po aktualizacji |
+| [docs/START.md](docs/START.md) | pierwsze 5 minut dla kogoś, kto nie zna RouterOS: od instalacji do pierwszego obrazu sieci |
 | [docs/ROUTERY.md](docs/ROUTERY.md) | co instaluje komenda konfiguracyjna na routerze, reguły firewalla dla whitelisty i blacklisty, routery poza siecią lokalną |
 | [docs/NTFY.md](docs/NTFY.md) | powiadomienia przez własny serwer ntfy: jak to działa, przetestowane wersje i minima, instalacja, konta, telefon (Android, iPhone), dostęp spoza domu, rozwiązywanie problemów |
 | [docs/BEZPIECZENSTWO.md](docs/BEZPIECZENSTWO.md) i [SECURITY.md](SECURITY.md) | zalecenia bezpieczeństwa i zgłaszanie błędów bezpieczeństwa |
