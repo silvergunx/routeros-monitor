@@ -30,3 +30,10 @@ def skips(base, eff):
     if not base or base <= 0:
         return 0
     return min(SKIP_MAX, max(0, round(eff / base) - 1))
+
+
+def expected_gap(measured, interval, eff):
+    """Odstęp między raportami, od którego liczymy progi „brak odpowiedzi” i offline: zmierzony (albo interwał z ustawień),
+    ale nie krótszy niż odstęp wynikający z polityki, bo serwer wie o zwolnieniu, zanim mediana próbek je zauważy."""
+    g = measured or interval
+    return max(g, eff) if eff else g

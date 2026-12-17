@@ -169,6 +169,8 @@ If a change affects the scripts on the routers, the release notes will say that 
 | Variable | Default | Description |
 |---|---|---|
 | `UPDATE_CHECK` | `1` | set to `0` to stop the panel from asking GitHub for new releases (see below) |
+| `OUI_DOWNLOAD` | `1` | set to `0` to stop the server from downloading the network card vendor registry from IEEE (the manual button in Settings still works; new installs start with it off, see the Privacy card) |
+| `CADDY_EXTRA` | `/etc/caddy/sites/*.caddy` | pattern of the additional Caddy site files imported after the panel's own configuration (empty = none); see *Additional sites in Caddy* |
 | `APP_CHANNEL` | `stable` | image channel: `stable`, `beta` or an exact version such as `1.0.0` |
 | `DB_PASSWORD` | – | PostgreSQL password (applied only when the database is first created) |
 | `ADMIN_USER` / `ADMIN_PASSWORD` | `admin` / – | the first administrator account |
@@ -186,7 +188,7 @@ If a change affects the scripts on the routers, the release notes will say that 
 
 **Update notice.** The panel (administrators only) shows a badge when a newer release exists on GitHub. The server asks the public
 GitHub API (`api.github.com`) at most every 6 hours, in the background, and sends nothing but its IP address and the application version
-in the User-Agent. Test versions (`-beta`) also see test releases. Disable it with `UPDATE_CHECK=0`. The panel never updates itself.
+in the User-Agent. Test versions (`-beta`) also see test releases. New installs start with this and the other queries the server makes on its own switched off (Settings → Security → Privacy); disable the update check for good with `UPDATE_CHECK=0`. The panel never updates itself.
 
 Do not use the `$` character in values (Compose treats it as a variable).
 The other settings (polling interval, speed test, whitelist, router order, HTTPS) are in the panel under **Settings**.

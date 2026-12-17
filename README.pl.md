@@ -169,6 +169,8 @@ Jeśli zmiana dotyczy skryptów na routerach, w opisie wersji będzie informacja
 | Zmienna | Domyślnie | Opis |
 |---|---|---|
 | `UPDATE_CHECK` | `1` | `0` wyłącza sprawdzanie nowych wydań na GitHubie (patrz niżej) |
+| `OUI_DOWNLOAD` | `1` | `0` wyłącza pobieranie rejestru producentów kart sieciowych z IEEE przez serwer (przycisk ręczny w Ustawieniach działa nadal; nowe instalacje startują z wyłączonym, patrz karta Prywatność) |
+| `CADDY_EXTRA` | `/etc/caddy/sites/*.caddy` | wzorzec plików dodatkowych stron Caddy importowanych po konfiguracji panelu (puste = brak); patrz *Dodatkowe strony w Caddy* |
 | `APP_CHANNEL` | `stable` | kanał obrazu: `stable`, `beta` albo konkretna wersja, np. `1.0.0` |
 | `DB_PASSWORD` | – | hasło bazy PostgreSQL (ustawiane tylko przy pierwszym starcie bazy) |
 | `ADMIN_USER` / `ADMIN_PASSWORD` | `admin` / – | pierwsze konto administratora |
@@ -186,7 +188,7 @@ Jeśli zmiana dotyczy skryptów na routerach, w opisie wersji będzie informacja
 
 **Powiadomienie o aktualizacji.** Panel (tylko administratorowi) pokazuje znaczek, gdy na GitHubie jest nowsze wydanie. Serwer pyta publiczne
 API GitHuba (`api.github.com`) najwyżej co 6 godzin, w tle, i nie wysyła nic poza adresem IP i wersją aplikacji w nagłówku User-Agent.
-Wersje testowe (`-beta`) widzą też wydania testowe. Wyłączysz to przez `UPDATE_CHECK=0`. Panel nigdy sam się nie aktualizuje.
+Wersje testowe (`-beta`) widzą też wydania testowe. Nowe instalacje startują z wyłączonym tym i innymi zapytaniami, które serwer wysyła sam (Ustawienia → Bezpieczeństwo → Prywatność); sprawdzanie wydań wyłączysz na stałe przez `UPDATE_CHECK=0`. Panel nigdy sam się nie aktualizuje.
 
 Nie używaj znaku `$` w wartościach (Compose traktuje go jako zmienną).
 Pozostałe ustawienia (interwał odczytu, test prędkości, whitelista, kolejność routerów, HTTPS) są w panelu w zakładce **Ustawienia**.

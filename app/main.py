@@ -17,7 +17,7 @@ import applog
 import notify
 import oui
 import httpx
-from fastapi import FastAPI, Request, Form, Depends, HTTPException, Body
+from fastapi import FastAPI, Request, Form, Depends, HTTPException
 from fastapi.responses import JSONResponse, RedirectResponse, PlainTextResponse, Response, FileResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
@@ -163,7 +163,8 @@ def reporting_gap(rid):
 
 
 def _gap(rid):
-    return reporting_gap(rid) or _INTERVAL_S[0]
+    e = _HW_EFF.get(rid)
+    return hwpolicy.expected_gap(reporting_gap(rid), _INTERVAL_S[0], e[1] if e else None)
 
 
 def auto_no_response(rid):
@@ -4690,9 +4691,9 @@ def _diag_applog(s):
     items = applog.recent()
     if not items:
         out.append("- (none)")
-    for ts, text in items:
+    for ts, line in items:
         stamp = dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        out.append("[%s UTC] %s" % (stamp, applog.scrub(text, names)))
+        out.append("[%s UTC] %s" % (stamp, applog.scrub(line, names)))
     return out
 
 
@@ -5499,6 +5500,9 @@ def router_hwpolicy(rid: int, mode: str = Form("auto"), s: Session = Depends(db)
         raise HTTPException(404)
     mode = hwpolicy.parse_mode(mode)
     sset(s, "hw_mode_%d" % rid, mode)
+    if rid in _HW_EFF:  # progi statusu liczymy od razu z nowego odstępu, zanim router dostanie polecenie w odpowiedzi
+        b = _HW_EFF[rid][0]
+        _HW_EFF[rid] = (b, hwpolicy.effective(b, hw_rec(s, r), mode))
     log(s, "profil sprzętu", "%s: odstęp raportów %s" % (r.name, {"auto": "wg rekomendacji klasy", "global": "wg ustawienia globalnego (na własne ryzyko)"}.get(mode, "stały, %s s" % mode)))
     s.commit()
     return RedirectResponse("/routers/%d#cfg" % rid, 303)
