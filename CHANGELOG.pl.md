@@ -8,7 +8,7 @@ Uwagi oznaczone **Routery** oznaczają, że trzeba ponownie wkleić komendę kon
 
 ## [Unreleased]
 
-Prace w toku na gałęzi `develop` (wersja 1.7.0).
+## [1.7.0] - 2026-12-17
 
 ### Dodano
 - **Ustawienia zasięgu sieci** (Ustawienia → Bezpieczeństwo): (1) „Przyjmuj dane od routerów tylko z sieci prywatnych i VPN” sprawia, że panel odrzuca pomiary, inwentarz, logi i komendy konfiguracyjne od routerów łączących się z adresów publicznych (domyślnie wyłączone, z potwierdzeniem, bo routery poza siecią lokalną przestałyby raportować; syslog z adresów publicznych też jest odrzucany); (2) „Połączenia z serwera do urządzeń tylko do adresów prywatnych” (domyślnie włączone) to zasada, której będą przestrzegać nadchodzące moduły, w których serwer sam łączy się z urządzeniem (sondy dostępności, SNMP). Sam panel nigdy nie łączy się z routerami RouterOS i niczego na nich nie zmienia. Ustawienie i liczba odrzuconych żądań są widoczne w „Zgłoś problem”.

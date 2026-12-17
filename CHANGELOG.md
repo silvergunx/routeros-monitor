@@ -7,7 +7,7 @@ Notes marked **Routers** mean the configuration command has to be pasted again o
 
 ## [Unreleased]
 
-Work in progress on `develop` (version 1.7.0).
+## [1.7.0] - 2026-12-17
 
 ### Added
 - **Network scope settings** (Settings → Security): (1) "Accept router data only from private networks and VPN" makes the panel reject readings, inventory, logs and configuration commands from routers that connect from public addresses (off by default, with a confirmation, because routers outside the local network would stop reporting; syslog from public addresses is rejected too); (2) "Connections from the server to devices only to private addresses" (on by default) is the rule that the upcoming modules in which the server itself connects to a device (availability probes, SNMP) will follow. The panel itself never connects to RouterOS routers and never changes anything on them. The setting and the number of rejected requests are shown in "Report a problem".
