@@ -7,6 +7,11 @@ Notes marked **Routers** mean the configuration command has to be pasted again o
 
 ## [Unreleased]
 
+Work in progress on `develop` (version 1.7.1).
+
+### Added
+- **Hardware profile, step 2: policy per router** (router page, Configuration tab): choose the interval between reports by the hardware class (recommended: a light router is not asked for data more often than every 30 s, a standard one every 10 s), by the global setting (ignoring the recommendation, at your own risk; a warning is shown for light hardware) or a fixed value. The profile only lengthens the interval, never shortens it below the global setting. The schedule on the router is not changed: the monitor script skips runs when the server tells it to, so the choice applies without pasting anything again. **Routers**: paste the configuration command once more (the script version is now 13); until then the page says that the choice has no effect.
+
 ## [1.7.0] - 2026-12-17
 
 ### Added

@@ -11,6 +11,7 @@ import version as appver
 import speedengines
 import netguard
 import caddyhosts
+import hwpolicy
 import backups as backuplib
 import applog
 import notify
@@ -715,7 +716,7 @@ def q(text):
 
 # Wersja skryptów na routerze. Zwiększ ją TYLKO wtedy, gdy zmiana skryptów wymaga ponownego wklejenia komendy konfiguracyjnej:
 # panel pokazuje wtedy administratorowi, że skrypt routera jest nieaktualny. Router podaje swoją wersję w każdym zapytaniu (cv).
-SCRIPT_VERSION = 12
+SCRIPT_VERSION = 13
 _ROUTER_COST = {}  # id routera -> ostatnie czasy zbierania danych przez skrypt monitora (ms), do profilu sprzetowego
 _ROUTER_CV = {}  # id routera -> wersja skryptu zgłoszona w ostatnim zapytaniu (0 = skrypt bez znacznika wersji); po restarcie pusto do pierwszego pomiaru
 
@@ -738,6 +739,13 @@ def script_stale(r):
 
 
 MON = r'''
+:global appSkip
+:if ([:typeof $appSkip] = "num") do={
+  :if ($appSkip > 0) do={
+    :set appSkip ($appSkip - 1)
+    :return
+  }
+}
 :if ([:len [/system script job find where script="app-monitor"]] <= 1) do={
   :local t0 [:timestamp]
   :local cpu [/system resource get cpu-load]
@@ -793,9 +801,14 @@ MON = r'''
   :local gms [:tostr ([:timestamp] - $t0)]
   :local j "{\"id\":\"$id\",\"ver\":\"$ver\",\"up\":\"$up\",\"cpu\":$cpu,\"tm\":$tm,\"fm\":$fm,\"temp\":$temp,\"conns\":$conns,\"gms\":\"$gms\",\"dhcp\":$dhcp,\"nw\":\5B$nw\5D,\"ifs\":\5B$ifs\5D}"
   :local resp ""
-  :do {:set resp ([/tool fetch url="@URL@/api/metrics?t=@TOKEN@&cv=@CV@&m=@MODS@" http-method=post http-data=$j http-header-field="Content-Type: application/json" output=user as-value]->"data")} on-error={
+  :do {:set resp ([/tool fetch url="@URL@/api/metrics?t=@TOKEN@&cv=@CV@&m=@MODS@&b=@EVERY@" http-method=post http-data=$j http-header-field="Content-Type: application/json" output=user as-value]->"data")} on-error={
     :delay 3s
-    :do {:set resp ([/tool fetch url="@URL@/api/metrics?t=@TOKEN@&cv=@CV@&m=@MODS@" http-method=post http-data=$j http-header-field="Content-Type: application/json" output=user as-value]->"data")} on-error={:log warning "app-monitor: brak polaczenia z serwerem aplikacji"}
+    :do {:set resp ([/tool fetch url="@URL@/api/metrics?t=@TOKEN@&cv=@CV@&m=@MODS@&b=@EVERY@" http-method=post http-data=$j http-header-field="Content-Type: application/json" output=user as-value]->"data")} on-error={:log warning "app-monitor: brak polaczenia z serwerem aplikacji"}
+  }
+  :set appSkip 0
+  :local sk [:find $resp "\"sk\":\""]
+  :if ([:typeof $sk] = "num") do={
+    :do {:set appSkip (([:tonum [:pick $resp ($sk + 6) ($sk + 7)]] * 10) + [:tonum [:pick $resp ($sk + 7) ($sk + 8)]])} on-error={:set appSkip 0}
   }
   :if ($resp ~ "\"live\":1") do={
     :if ([:len [/system script job find where script="app-live"]] = 0) do={:execute script="/system script run app-live"}
@@ -1002,7 +1015,7 @@ def setup_rsc(request: Request, t: str, iface: str = "ether1", list: str = "whit
     topo = 1 if topo_on(s) else 0
     base = str(request.base_url).rstrip("/")
     rep = {"@URL@": base, "@TOKEN@": t, "@IFACE@": clean(iface, "ether1"), "@LIST@": clean(list, "whitelist"),
-           "@CV@": str(SCRIPT_VERSION), "@MODS@": "x" + "w" * wl + "b" * bl + "t" * topo, "@SPEEDURL@": SPEED_URL, "@SPEEDBYTES@": str(SPEED_BYTES), "@SPEEDN@": str(SPEED_STREAMS_ROUTER)}
+           "@CV@": str(SCRIPT_VERSION), "@EVERY@": str(every if every in INTERVALS else 60), "@MODS@": "x" + "w" * wl + "b" * bl + "t" * topo, "@SPEEDURL@": SPEED_URL, "@SPEEDBYTES@": str(SPEED_BYTES), "@SPEEDN@": str(SPEED_STREAMS_ROUTER)}
 
     def fill(x):
         for k, v in rep.items():
@@ -1294,14 +1307,15 @@ async def upgrade_report(request: Request, t: str):
 
 
 @app.post("/api/metrics")
-async def metrics(request: Request, t: str, cv: str = "", m: str = ""):
+async def metrics(request: Request, t: str, cv: str = "", m: str = "", b: str = ""):
     raw = (await request.body()).decode("utf-8", "replace")
-    return await run_in_threadpool(store_metrics, t, raw, request.client.host if request.client else None, int(cv) if cv.isdigit() else 0, m[:10])
+    return await run_in_threadpool(store_metrics, t, raw, request.client.host if request.client else None, int(cv) if cv.isdigit() else 0, m[:10],
+                                  int(b) if b.isdigit() and int(b) in INTERVALS else 0)
 
 
-def store_metrics(t, raw, ip=None, cv=0, mods=""):
+def store_metrics(t, raw, ip=None, cv=0, mods="", base=0):
     with Session(engine) as s:
-        return _store_metrics(s, t, raw, ip, cv, mods)
+        return _store_metrics(s, t, raw, ip, cv, mods, base)
 
 
 def _median(v):
@@ -1370,7 +1384,7 @@ def nw_metrics(r, d):
     return out
 
 
-def _store_metrics(s, t, raw, ip=None, cv=0, mods=""):
+def _store_metrics(s, t, raw, ip=None, cv=0, mods="", base=0):
     r = get_router(s, t)
     _ROUTER_CV[r.id] = cv
     _ROUTER_MODS[r.id] = mods or None
@@ -1442,7 +1456,12 @@ def _store_metrics(s, t, raw, ip=None, cv=0, mods=""):
     cutoff = n - dt.timedelta(days=RETENTION)
     s.execute(delete(Metric).where(Metric.router_id == r.id, Metric.ts < cutoff))
     s.commit()
-    return {"ok": True, "live": 1 if r.live else 0}
+    sk = 0
+    if base and cv >= 13 and not r.live:  # skrypt od wersji 13 umie pomijać uruchomienia; na żywo router raportuje bez ograniczeń
+        eff = hwpolicy.effective(base, hw_rec(s, r), hw_mode(s, r))
+        sk = hwpolicy.skips(base, eff)
+        _HW_EFF[r.id] = (base, eff)
+    return {"ok": True, "live": 1 if r.live else 0, "sk": "%02d" % sk}
 
 
 # ---------- inventory (DHCP / Wi-Fi / VPN) ----------
@@ -1951,6 +1970,41 @@ ARCH_FACTOR = {"smips": 0.5, "mipsbe": 0.5, "mmips": 0.7, "arm": 1.0, "arm64": 1
 HW_REC_MIN = {"light": 30, "standard": 10, "strong": 1}  # rekomendowany najkrotszy interwal monitoringu (s) dla klasy; uzytkownik moze go przekroczyc
 
 
+def hw_class(d):
+    """(klasa, wskaźnik) z inwentarza systemu: lekka / standardowa / mocna / nieznana."""
+    arch = (d.get("arch") or "").lower()
+    cores, mhz, mem = num(d.get("cpus")), num(d.get("mhz")), num(d.get("tm"))
+    points = round(cores * mhz * ARCH_FACTOR.get(arch, 1.0)) if cores and mhz else None
+    if points is None:
+        return "unknown", None
+    if points < 800 or (mem and mem <= 64 * 1024 * 1024):
+        return "light", points
+    return ("standard" if points < 3000 else "strong"), points
+
+
+_HW_REC = {}  # id routera -> (rekomendowany odstęp w s, czas obliczenia)
+_HW_EFF = {}  # id routera -> (interwał harmonogramu, efektywny odstęp) z ostatniego raportu
+
+
+def hw_rec(s, r):
+    """Rekomendowany najkrótszy odstęp (s) dla klasy sprzętu routera; liczony z inwentarza systemu i pamiętany przez 5 minut."""
+    c = _HW_REC.get(r.id)
+    if c and time.time() - c[1] < 300:
+        return c[0]
+    row = s.scalar(select(Inv).where(Inv.router_id == r.id, Inv.kind == "sys"))
+    try:
+        d = json.loads(row.data) if row else {}
+    except ValueError:
+        d = {}
+    rec = HW_REC_MIN.get(hw_class(d)[0])
+    _HW_REC[r.id] = (rec, time.time())
+    return rec
+
+
+def hw_mode(s, r):
+    return hwpolicy.parse_mode(sget(s, "hw_mode_%d" % r.id, "auto"))
+
+
 def hw_profile(s, r):
     """Profil sprzetowy routera: parametry z inwentarza systemu, klasa (lekka/standardowa/mocna) ze wskaznika rdzenie x MHz x wspolczynnik
     architektury oraz pomiary (srednie CPU, czas zbierania danych, ruch WAN, rozmiar tabel). Pomiary maja pierwszenstwo przed klasa."""
@@ -1961,15 +2015,7 @@ def hw_profile(s, r):
         d = {}
     arch = (d.get("arch") or "").lower()
     cores, mhz, mem = num(d.get("cpus")), num(d.get("mhz")), num(d.get("tm"))
-    points = round(cores * mhz * ARCH_FACTOR.get(arch, 1.0)) if cores and mhz else None
-    if points is None:
-        klass = "unknown"
-    elif points < 800 or (mem and mem <= 64 * 1024 * 1024):
-        klass = "light"
-    elif points < 3000:
-        klass = "standard"
-    else:
-        klass = "strong"
+    klass, points = hw_class(d)
     cpu_avg, cpu_max = s.execute(select(func.avg(Metric.cpu), func.max(Metric.cpu)).where(
         Metric.router_id == r.id, Metric.ts > now() - dt.timedelta(minutes=30))).one()
     cost = _ROUTER_COST.get(r.id) or []
@@ -1990,7 +2036,9 @@ def hw_profile(s, r):
             "gms": round(statistics.median(cost), 1) if cost else None, "gap": round(gap, 1) if gap else None,
             "wan": round((w.rx_mbps or 0) + (w.tx_mbps or 0), 1) if w else None,
             "leases": int(num(d.get("dhn")) or 0), "arp": int(num(d.get("arpn")) or 0),
-            "faster": bool(gap and rec and gap < rec * 0.9), "verdict": verdict, "known": bool(d.get("arch"))}
+            "faster": bool(gap and rec and gap < rec * 0.9), "verdict": verdict, "known": bool(d.get("arch")),
+            "mode": hw_mode(s, r), "pol": _HW_EFF.get(r.id), "script_ok": _ROUTER_CV.get(r.id, 0) >= 13,
+            "fixed": hwpolicy.FIXED_CHOICES}
 
 
 def inventory_view(s, r):
@@ -5442,6 +5490,18 @@ def settings_scope(request: Request, local_only: str = Form(""), targets_private
     s.commit()
     scope_load(s)
     return settings_view(request, s, tr("msg.scope_saved"), True)
+
+
+@app.post("/routers/{rid}/hwpolicy", dependencies=[Depends(admin)])
+def router_hwpolicy(rid: int, mode: str = Form("auto"), s: Session = Depends(db)):
+    r = s.get(Router, rid)
+    if not r:
+        raise HTTPException(404)
+    mode = hwpolicy.parse_mode(mode)
+    sset(s, "hw_mode_%d" % rid, mode)
+    log(s, "profil sprzętu", "%s: odstęp raportów %s" % (r.name, {"auto": "wg rekomendacji klasy", "global": "wg ustawienia globalnego (na własne ryzyko)"}.get(mode, "stały, %s s" % mode)))
+    s.commit()
+    return RedirectResponse("/routers/%d#cfg" % rid, 303)
 
 
 @app.post("/settings/quietfetch", dependencies=[Depends(admin)])

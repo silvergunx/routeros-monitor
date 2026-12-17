@@ -8,6 +8,11 @@ Uwagi oznaczone **Routery** oznaczają, że trzeba ponownie wkleić komendę kon
 
 ## [Unreleased]
 
+Prace w toku na gałęzi `develop` (wersja 1.7.1).
+
+### Dodano
+- **Profil sprzętowy, etap 2: polityka per router** (strona routera, zakładka Konfiguracja): odstęp między raportami wybierasz według klasy sprzętu (zalecane: lekki router nie jest pytany częściej niż co 30 s, standardowy co 10 s), według ustawienia globalnego (z pominięciem rekomendacji, na własne ryzyko; dla słabego sprzętu pojawia się ostrzeżenie) albo jako stałą wartość. Profil tylko wydłuża odstęp, nigdy nie skraca go poniżej ustawienia globalnego. Harmonogram na routerze się nie zmienia: skrypt monitora pomija uruchomienia na polecenie serwera, więc wybór działa bez ponownego wklejania komendy. **Routery**: wklej komendę konfiguracyjną jeszcze raz (skrypt w wersji 13); do tego czasu strona informuje, że wybór nie działa.
+
 ## [1.7.0] - 2026-12-17
 
 ### Dodano

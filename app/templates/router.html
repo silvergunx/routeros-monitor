@@ -160,6 +160,15 @@ o.querySelector('summary').addEventListener('click',e=>{if(o.classList.contains(
 <tr><td>{{ t('hw.m.wan') }}</td><td>{% if hw.wan is not none %}{{ hw.wan|string|replace('.', ',') }} Mb/s{% else %}-{% endif %}</td></tr>
 <tr><td>{{ t('hw.m.tables') }}</td><td>{{ t('hw.m.tables_v', l=hw.leases, a=hw.arp) }}</td></tr></table></div>
 {% if hw.verdict != 'none' %}<p class="small {{ 'warn' if hw.verdict=='busy' else ('ok' if hw.verdict=='ok' else '') }}">{{ t('hw.v.' ~ hw.verdict) }}{% if hw.faster %} {{ t('hw.v.faster', n=hw.rec_min) }}{% endif %}</p>{% endif %}
+<form method="post" action="/routers/{{ r.id }}/hwpolicy" class="small" style="margin:8px 0"><b>{{ t('hw.pol.title') }}</b>{{ hint('hw_policy') }}
+<select name="mode" onchange="this.form.submit()" style="margin-left:6px">
+<option value="auto" {{'selected' if hw.mode=='auto'}}>{{ t('hw.pol.auto') }}</option>
+<option value="global" {{'selected' if hw.mode=='global'}}>{{ t('hw.pol.global') }}</option>
+{% for n in hw.fixed %}<option value="{{ n }}" {{'selected' if hw.mode==(n|string)}}>{{ t('hw.pol.fixed', n=n) }}</option>{% endfor %}
+</select>
+<noscript><button class="p">{{ t('common.save') }}</button></noscript></form>
+{% if hw.pol and hw.script_ok %}<p class="small">{{ t('hw.pol.now', eff=hw.pol[1], base=hw.pol[0]) }}</p>{% elif not hw.script_ok %}<p class="small warn">{{ t('hw.pol.old') }}</p>{% endif %}
+{% if hw.mode=='global' and hw.klass=='light' %}<p class="small warn">{{ t('hw.pol.risk') }}</p>{% endif %}
 <p class="mut small">{{ t('hw.help') }}</p></div><hr style="border:0;border-top:1px solid var(--bd);margin:12px 0">{% endif %}
 <p>{{ th('rp.cfg_paste.html') }}</p>
 <pre>{{cmd}}</pre>

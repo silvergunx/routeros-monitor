@@ -1000,5 +1000,13 @@
   "set.qf.help": "Skrypty panelu wysyłają dane przez /tool fetch, a RouterOS zapisuje każde takie zapytanie w logu (kilkanaście wpisów na minutę), co zapycha log. Gdy włączone, komenda konfiguracyjna routera dodaje wyjątek tylko do domyślnej reguły logu w pamięci; błędy skryptów nadal są widoczne. Zmiana działa po ponownym wklejeniu komendy na routerze.",
   "msg.quiet_saved": "Zapisano. Wklej komendę konfiguracyjną ponownie na routerach, żeby zmiana zadziałała.",
   "hint.quiet_fetch": "Każde wysłanie danych do panelu RouterOS zapisuje w swoim logu jako wpis fetch. Ten przełącznik ukrywa te wpisy, żeby nie zasłaniały innych zdarzeń.",
-  "set.https.sites": "Strony z plików sites/*.caddy (dodatkowe strony Caddy) są zawsze dołączane do konfiguracji, także po zapisie tych ustawień i po restarcie aplikacji."
+  "set.https.sites": "Strony z plików sites/*.caddy (dodatkowe strony Caddy) są zawsze dołączane do konfiguracji, także po zapisie tych ustawień i po restarcie aplikacji.",
+  "hw.pol.title": "Odstęp między raportami",
+  "hw.pol.auto": "Według klasy sprzętu (zalecane)",
+  "hw.pol.global": "Według ustawienia globalnego (na moje ryzyko)",
+  "hw.pol.fixed": "Stały: co {n} s",
+  "hw.pol.now": "Router wysyła dane co {eff} s (ustawienie globalne: {base} s). Profil tylko wydłuża odstęp, nigdy go nie skraca poniżej ustawienia globalnego.",
+  "hw.pol.old": "Ten router ma starszy skrypt, więc wybór nie działa. Wklej ponownie komendę konfiguracyjną (skrypt w wersji 13).",
+  "hw.pol.risk": "Słaby sprzęt przy częstym raportowaniu może się przeciążyć: obserwuj CPU w pomiarach powyżej. Zawsze możesz wrócić do „Według klasy sprzętu”.",
+  "hint.hw_policy": "Panel nie zmienia harmonogramu na routerze: skrypt co jakiś czas pomija uruchomienia na polecenie serwera. „Według klasy sprzętu” chroni słabszy router przed zbyt częstym raportowaniem; możesz to zmienić i sprawdzić na własną odpowiedzialność."
 }

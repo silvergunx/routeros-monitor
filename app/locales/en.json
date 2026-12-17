@@ -999,5 +999,13 @@
   "set.qf.help": "The panel's scripts send data with /tool fetch and RouterOS writes every such request to its log (a dozen entries a minute), which fills the log. When on, the router configuration command adds an exception only to the default in-memory log rule; script errors stay visible. The change takes effect after you paste the command on the router again.",
   "msg.quiet_saved": "Saved. Paste the configuration command on the routers again for the change to take effect.",
   "hint.quiet_fetch": "Every time data is sent to the panel RouterOS records it in its log as a fetch entry. This switch hides those entries so they do not bury other events.",
-  "set.https.sites": "Sites from the sites/*.caddy files (additional Caddy sites) are always included in the configuration, also after saving these settings and after the application restarts."
+  "set.https.sites": "Sites from the sites/*.caddy files (additional Caddy sites) are always included in the configuration, also after saving these settings and after the application restarts.",
+  "hw.pol.title": "Interval between reports",
+  "hw.pol.auto": "By hardware class (recommended)",
+  "hw.pol.global": "By the global setting (at my own risk)",
+  "hw.pol.fixed": "Fixed: every {n} s",
+  "hw.pol.now": "The router sends data every {eff} s (global setting: {base} s). The profile only lengthens the interval, it never shortens it below the global setting.",
+  "hw.pol.old": "This router runs an older script, so the choice has no effect. Paste the configuration command again (script version 13).",
+  "hw.pol.risk": "Weak hardware reporting often can get overloaded: watch the CPU in the measurements above. You can always go back to \"By hardware class\".",
+  "hint.hw_policy": "The panel does not change the schedule on the router: the script skips runs now and then when the server tells it to. \"By hardware class\" protects a weaker router from reporting too often; you can change it and test it at your own risk."
 }
