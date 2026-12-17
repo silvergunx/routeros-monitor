@@ -28,6 +28,9 @@ Notes marked **Routers** mean the configuration command has to be pasted again o
 ### Changed
 - The VPN inventory script (`app-inv-vpn`) now runs only on routers that have something to report (a WireGuard interface, PPP/VPN sessions or client tunnels, or IPsec peers), so a router without any VPN no longer sends VPN requests every minute. The panel stops showing VPN entries that were not refreshed for 5 minutes. **Routers**: paste the configuration command again (script version 9).
 
+### Fixed
+- The DHCP inventory script (`app-inv-dhcp`) no longer ends with `Status 400, Bad Request` every minute: a device announcing control characters in a text field (such as the DHCP `class-id`) made the server reject the whole batch, so the device list stopped refreshing. The server now accepts such characters in text fields. No change on the routers is needed.
+
 ## [1.6.0] - 2026-11-12
 
 ### Added
